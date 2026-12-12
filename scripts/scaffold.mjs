@@ -442,6 +442,7 @@ function buildPlan(config, saved) {
       { name: "Start DDEV", command: "ddev", args: ["start"] },
       {
         name: "Install TYPO3 base distribution",
+        createsProject: true,
         command: "ddev",
         args: [
           "composer",
@@ -554,7 +555,10 @@ async function main() {
   const envPath = path.join(repoRoot, ".env.local");
   const summaryPath = path.join(instanceDir, ".codex-scaffold", "summary.md");
 
-  const existing = await loadState(statePath);
+  // DDEV requires a clean Composer root until create-project finishes.
+  const saved = await loadState(statePath);
+  let checkpointPath = saved ? statePath : path.join(instanceDir, ".ddev", ".codex-scaffold.json");
+  const existing = saved ?? await loadState(checkpointPath);
   config.projectName = existing?.projectName ?? resolveProjectName(instanceDir, config.projectName);
   config.siteUrl = existing?.siteUrl ?? `https://${config.projectName}.ddev.site`;
   checkScaffoldConnection(repoRoot, config.siteUrl);
@@ -620,14 +624,13 @@ async function main() {
     process.env.TYPO3_OAUTH_CLIENT_SECRET,
   ].filter(Boolean);
   if (!config.dryRun) {
-    await ensureDir(instanceDir);
-    await ensureDir(path.join(instanceDir, ".codex-scaffold"));
+    await ensureDir(path.dirname(checkpointPath));
   }
 
   console.log(`Scaffolding TYPO3 instance in ${instanceDir}`);
   console.log(`Project name: ${config.projectName}`);
   console.log(`Mode: ${config.dryRun ? "dry-run" : "execute"}`);
-  console.log(`Private credentials: ${statePath}`);
+  console.log(`Private credentials: ${checkpointPath}`);
   console.log("");
 
   for (const step of plan.steps.slice(start)) {
@@ -638,7 +641,7 @@ async function main() {
 
     console.log(`- ${step.name}`);
     if (!config.dryRun) {
-      await saveState(statePath, { ...state, status: "incomplete", nextStep: step.name });
+      await saveState(checkpointPath, { ...state, status: "incomplete", nextStep: step.name });
     }
 
     if (step.writeFile) {
@@ -680,6 +683,12 @@ async function main() {
       env: step.env,
       secrets,
     });
+    if (step.createsProject) {
+      await ensureDir(path.dirname(statePath));
+      await rename(checkpointPath, statePath);
+      checkpointPath = statePath;
+      console.log(`Private credentials moved to: ${statePath}`);
+    }
   }
 
   if (config.dryRun) {

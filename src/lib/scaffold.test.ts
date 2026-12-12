@@ -30,6 +30,17 @@ function scaffoldFixture(shellEnv: Record<string, string> = {}) {
   for (const command of ["ddev", "composer", "php", "shell"]) {
     writeFileSync(path.join(bin, command), `#!/bin/sh
 echo "$0 $*" >> "$CALLS"
+if [ "$1 $2" = "composer create-project" ]; then
+  # DDEV checks the project root and skips its own configuration directory.
+  for entry in * .[!.]* ..?*; do
+    [ -e "$entry" ] || continue
+    case "$entry" in
+      .ddev|.git|.idea|.vscode|.claude|.devcontainer|.DS_Store|.tarballs|public) ;;
+      *) echo "Unexpected project entry: $entry" >&2; exit 1 ;;
+    esac
+  done
+  if [ -f "$CALLS.fail-create" ]; then exit 1; fi
+fi
 if [ "$ECHO_SECRETS" ]; then
   echo "$TYPO3_SETUP_ADMIN_PASSWORD"
   echo "$TYPO3_BE_USER_PASSWORD $TYPO3_OAUTH_CLIENT_SECRET" >&2
@@ -110,6 +121,26 @@ describe("scaffold lifecycle", () => {
     const restored = parseEnv(readFileSync(envPath, "utf8"));
     expect(restored).toEqual({ ...parseEnv(original), SESSION_SECRET: "untouched" });
     expect(readFileSync(summaryPath, "utf8")).toBe(summary);
+  });
+
+  it("resumes a failed Composer install without leaving credentials at the project root", () => {
+    const { directory, invoke, run, calls, statePath } = scaffoldFixture();
+    writeFileSync(`${calls}.fail-create`, "");
+    const failed = invoke();
+    expect(failed.status).toBe(1);
+    const earlyPath = path.join(directory, "typo3-instance", ".ddev", ".codex-scaffold.json");
+    expect(failed.stdout).toContain(earlyPath);
+    expect(statSync(earlyPath).mode & 0o777).toBe(0o600);
+    const early = JSON.parse(readFileSync(earlyPath, "utf8"));
+
+    rmSync(`${calls}.fail-create`);
+    writeFileSync(calls, "");
+    run();
+    expect(readFileSync(calls, "utf8")).not.toContain("config --auto");
+    expect(existsSync(earlyPath)).toBe(false);
+    expect(JSON.parse(readFileSync(statePath, "utf8"))).toMatchObject({
+      status: "complete", credentials: early.credentials,
+    });
   });
 
   it("keeps credentials after a late failure and resumes without recreating accounts", () => {

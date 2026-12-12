@@ -342,7 +342,7 @@ pnpm scaffold --help
 - Checks that `ddev`, `composer`, and `php` are available.
 - Configures a TYPO3 DDEV project.
 - Installs TYPO3 base distribution and `hn/typo3-mcp-server`.
-- Saves admin, editor and OAuth credentials in `typo3-instance/.codex-scaffold/state.json` before provisioning. The CLI prints the file location. Keep this file, `summary.md` and `.env.local` private. The CLI creates them with owner-only permissions.
+- Saves admin, editor and OAuth credentials in `typo3-instance/.ddev/.codex-scaffold.json` before provisioning. Once Composer creates the project, the CLI moves them to `typo3-instance/.codex-scaffold/state.json`. The CLI prints the file location. Keep this file, `summary.md` and `.env.local` private. The CLI creates them with owner-only permissions.
 - After a failure, check the failed step for partial changes, correct the problem and rerun the same command with the same hooks. The CLI resumes at that step using the saved credentials.
 - After setup completes, rerunning `pnpm scaffold` restores missing files. Use `pnpm scaffold --force` to rewrite the summary and the managed settings in `.env.local` from saved state. Other app settings stay intact. Neither command reruns provisioning or hooks.
 - Use `--dry-run` to preview the plan without writing files or running commands.
