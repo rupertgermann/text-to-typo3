@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ConversationPage from "./page";
 import { db, setupTestDatabase, type TestDatabase } from "@/test/database";
@@ -10,37 +10,24 @@ import {
 import { conversations, messages } from "@/lib/db/schema";
 
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({}),
   redirect: (path: string) => {
     throw new Error(`redirect:${path}`);
   },
 }));
-vi.mock("@/lib/user-settings", () => ({
-  getPublicUserSettings: () =>
-    Promise.resolve({
-      userId: LOCAL_TOKEN_USER_ID,
-      modelId: null,
-      modelContextWindow: null,
-      hasOpenAIKey: false,
-      lmstudioBaseUrl: null,
-      lmstudioModelId: null,
-      customProviders: [],
-    }),
-}));
-vi.mock("@/lib/models", () => ({
-  getSelectedModelSummary: () => ({
-    id: "gpt-5-nano",
-    name: "GPT-5 Nano",
-    providerName: "OpenAI",
-  }),
-}));
 
-describe("conversation page token summary", () => {
+describe("conversation page", () => {
   let testDatabase: TestDatabase | null = null;
 
   beforeEach(async () => {
     testDatabase = setupTestDatabase();
     stubTokenAuthEnv();
     await seedLocalTokenUser();
+    await db.insert(conversations).values({
+      id: "owned",
+      user_id: LOCAL_TOKEN_USER_ID,
+      title: "Owned",
+    });
   });
 
   afterEach(() => {
@@ -49,12 +36,18 @@ describe("conversation page token summary", () => {
     testDatabase = null;
   });
 
-  it("renders assistant token totals from the SQL aggregate", async () => {
-    await db.insert(conversations).values({
-      id: "owned",
-      user_id: LOCAL_TOKEN_USER_ID,
-      title: "Owned",
+  it("renders Logout as a submit button in the header logout form", async () => {
+    const page = await ConversationPage({
+      params: Promise.resolve({ id: "owned" }),
     });
+    const header = renderToStaticMarkup(page).match(/<header\b[\s\S]*?<\/header>/)?.[0];
+
+    expect(header).toMatch(
+      /<form[^>]* action="\/api\/auth\/logout"[^>]*>\s*<button[^>]* type="submit"[^>]*>Logout<\/button>/,
+    );
+  });
+
+  it("renders assistant token totals from the SQL aggregate", async () => {
     await db.insert(messages).values([
       {
         conversation_id: "owned",
@@ -83,27 +76,8 @@ describe("conversation page token summary", () => {
       params: Promise.resolve({ id: "owned" }),
     });
 
-    expect(collectText(page)).toContain("Conversation workspace · 160 in, 42 out");
+    expect(renderToStaticMarkup(page)).toContain(
+      "Conversation workspace · 160 in, 42 out",
+    );
   });
 });
-
-function collectText(node: ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") {
-    return String(node);
-  }
-
-  if (!node || typeof node !== "object") {
-    return "";
-  }
-
-  if (Array.isArray(node)) {
-    return node.map(collectText).join("");
-  }
-
-  if ("props" in node && node.props && typeof node.props === "object") {
-    const props = node.props as { children?: ReactNode };
-    return collectText(props.children);
-  }
-
-  return "";
-}
