@@ -126,6 +126,20 @@ it("does not PATCH after the first settings GET fails", async () => {
   await form.handleSave();
   expect(patches()).toHaveLength(0);
 });
+it("shows a configured key only while editing its saved provider endpoint", async () => {
+  draw();
+  request.resolve(Response.json(saved));
+  const form = await settle();
+  expect(form.customProviders[0].hasApiKey).toBe(true);
+
+  form.updateCustomProvider("provider", { baseUrl: "http://other-provider.local/v1" });
+  expect(draw().customProviders[0].hasApiKey).toBe(false);
+  form.updateCustomProvider("provider", { baseUrl: "http://saved-provider.local/v2" });
+  expect(draw().customProviders[0].hasApiKey).toBe(false);
+  form.updateCustomProvider("provider", { baseUrl: "http://SAVED-provider.local:80/v1///" });
+  expect(draw().customProviders[0].hasApiKey).toBe(true);
+});
+
 it("saves loaded settings, the selected model, and entered provider keys", async () => {
   draw(); request.resolve(Response.json(saved));
   let form = await settle();

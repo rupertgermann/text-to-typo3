@@ -69,7 +69,7 @@ describe("chat route integration", () => {
       }
       return realFetch(input, init);
     });
-    const chat = new Chat({ transport: stoppableTransport("stop-audit") });
+    const chat = new Chat({ transport: stoppableTransport("stop-audit", { autoApproveWrites: true }) });
     const sending = chat.sendMessage({ text: "Create a page" });
     await entered.promise;
     try {
@@ -126,7 +126,7 @@ describe("chat route integration", () => {
       }
       return response;
     });
-    const chat = new Chat({ transport: stoppableTransport("stop-flight"), messages: before });
+    const chat = new Chat({ transport: stoppableTransport("stop-flight", { autoApproveWrites: true }), messages: before });
     const sending = kind === "regenerate"
       ? chat.regenerate({ messageId: "stop-answer" })
       : chat.sendMessage({ ...(kind === "edit" ? { messageId: "stop-user" } : {}), text: "Create pages" });
@@ -246,7 +246,7 @@ describe("chat route integration", () => {
       }
       return response;
     });
-    const response = await postChat({ conversationId: "delete-active", text: "Create a page" });
+    const response = await postChat({ conversationId: "delete-active", text: "Create a page", autoApproveWrites: true });
     const finished = lostResponse ? response.body?.cancel() : response.text();
     await entered.promise;
     try {
@@ -294,7 +294,7 @@ describe("chat route integration", () => {
     const deletion = deleteChat("delete-first");
     await entered.promise;
     try {
-      expect((await postChat({ conversationId: "delete-first", text: "Create a page" })).status).toBe(409);
+      expect((await postChat({ conversationId: "delete-first", text: "Create a page", autoApproveWrites: true })).status).toBe(409);
       expect((await deleteChat("delete-first")).status).toBe(409);
     } finally {
       resume.resolve();
@@ -336,7 +336,7 @@ describe("chat route integration", () => {
       }
       return response;
     });
-    const chat = new Chat({ transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "nano-bridge" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
+    const chat = new Chat({ transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "nano-bridge", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
     await chat.sendMessage({ text: "Create a page" });
     expect(chat.error).toBeUndefined();
     expect(fakeMcp.toolCalls, JSON.stringify(chat.messages)).toHaveLength(1);
@@ -365,7 +365,7 @@ describe("chat route integration", () => {
       }
       return realFetch(request, init);
     });
-    const chat = new Chat({ transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "recoverable" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
+    const chat = new Chat({ transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "recoverable", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
     await chat.sendMessage({ text: kind === "read" ? "Read the tree" : "Create a page" });
     expect(chat.error).toBeUndefined();
     expect(fakeMcp.toolCalls).toHaveLength(1);
@@ -385,7 +385,7 @@ describe("chat route integration", () => {
       createTextResponse({ text: "Next turn" }),
     ] });
     await seedTokenModeConversation({ conversationId: "tls-write", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "TLS write", autoApproveWrites: true });
-    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "tls-write" }, fetch: async (input, init) => POST(new NextRequest(String(input), { ...init, signal: init?.signal ?? undefined })) });
+    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "tls-write", autoApproveWrites: true }, fetch: async (input, init) => POST(new NextRequest(String(input), { ...init, signal: init?.signal ?? undefined })) });
     const chat = new Chat({ transport });
     await chat.sendMessage({ text: "Create two pages" });
 
@@ -422,7 +422,7 @@ describe("chat route integration", () => {
       }
       return response;
     });
-    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "uncertain" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
+    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "uncertain", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
     const chat = new Chat({ transport, messages: before });
     if (kind === "regenerate") await chat.regenerate({ messageId: "original-answer" });
     else if (kind === "edit") await chat.sendMessage({ messageId: "uncertain-user", text: "Create a different page" });
@@ -457,17 +457,17 @@ describe("chat route integration", () => {
     const before = await persistedUiMessages("failed-write");
     const response = await POST(new Request("http://localhost/api/chat", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "failed-write", trigger: kind === "regenerate" ? "regenerate-message" : "submit-message", messageId: kind === "new" ? undefined : kind === "regenerate" ? "old-answer" : "write-user", messages: kind === "new" ? [{ id: "write-user", role: "user", parts: [{ type: "text", text: "Create a page" }] }] : kind === "edit" ? [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] : before }),
+      body: JSON.stringify({ conversationId: "failed-write", autoApproveWrites: true, trigger: kind === "regenerate" ? "regenerate-message" : "submit-message", messageId: kind === "new" ? undefined : kind === "regenerate" ? "old-answer" : "write-user", messages: kind === "new" ? [{ id: "write-user", role: "user", parts: [{ type: "text", text: "Create a page" }] }] : kind === "edit" ? [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] : before }),
     }) as never);
     expect(await response.text()).toContain('"type":"error"');
     const saved = await persistedUiMessages("failed-write");
     expect(saved.slice(0, before.length)).toEqual(before);
     expect(saved.at(-1)?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ toolCallId: "completed-write", state: "output-available" })]));
-    const reloaded = new Chat({ messages: saved, transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "failed-write" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
+    const reloaded = new Chat({ messages: saved, transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "failed-write", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
     await reloaded.sendMessage({ messageId: "write-user", parts: saved[0].parts });
     expect(reloaded.error?.message).toContain("new message");
     expect(await persistedUiMessages("failed-write")).toEqual(saved);
-    const regenerate = await POST(new Request("http://localhost/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: "failed-write", trigger: "regenerate-message", messageId: saved.at(-1)?.id, messages: saved }) }) as never);
+    const regenerate = await POST(new Request("http://localhost/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: "failed-write", autoApproveWrites: true, trigger: "regenerate-message", messageId: saved.at(-1)?.id, messages: saved }) }) as never);
     expect(regenerate.status).toBe(409);
     expect(await regenerate.text()).toContain("new message");
     expect(fakeMcp.toolCalls).toHaveLength(1);
@@ -1609,7 +1609,42 @@ describe("chat route integration", () => {
     ).toBe("I will adjust the write.");
   });
 
-  it("executes write tools without pausing when auto-approve writes is enabled", async () => {
+  it.each([
+    { saved: true, tab: false },
+    { saved: false, tab: true },
+    { saved: true, tab: undefined },
+    { saved: true, tab: "true" },
+  ])("pauses writes for approval when saved=$saved and tab=$tab", async ({ saved, tab }) => {
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({
+      chatResponses: [
+        createToolCallResponse({
+          toolCallId: "call-write-pending",
+          toolName: "WriteTable",
+          argumentsJson: JSON.stringify({ table: "tt_content", data: { header: "Review me" } }),
+        }),
+      ],
+    });
+    await seedTokenModeConversation({
+      conversationId: "write-pending",
+      fakeMcpUrl: fakeMcp.url,
+      fakeModelUrl: fakeModel.url,
+      title: "Approval required",
+      autoApproveWrites: saved,
+    });
+
+    const response = await postChat({
+      conversationId: "write-pending",
+      text: "Create a content element",
+      autoApproveWrites: tab,
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('"type":"tool-approval-request"');
+    expect(fakeMcp.toolCalls).toEqual([]);
+  });
+
+  it("executes a write when the conversation and the submitting tab both opt in", async () => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({
       chatResponses: [
@@ -1636,6 +1671,7 @@ describe("chat route integration", () => {
     const response = await postChat({
       conversationId: "conversation-write-auto",
       text: "Create a content element",
+      autoApproveWrites: true,
     });
 
     expect(response.status).toBe(200);
@@ -1813,9 +1849,11 @@ async function postChatMessages({
 async function postChat({
   conversationId,
   text,
+  autoApproveWrites,
 }: {
   conversationId: string;
   text: string;
+  autoApproveWrites?: unknown;
 }) {
   return POST(
     new Request("http://localhost/api/chat", {
@@ -1823,6 +1861,7 @@ async function postChat({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         conversationId,
+        autoApproveWrites,
         messages: [
           {
             id: crypto.randomUUID(),
@@ -1876,10 +1915,10 @@ async function deleteChat(conversationId: string) {
   );
 }
 
-function stoppableTransport(conversationId: string) {
+function stoppableTransport(conversationId: string, options?: { autoApproveWrites: boolean }) {
   return new DefaultChatTransport({
     api: "http://localhost/api/chat",
-    body: { conversationId },
+    body: { conversationId, ...options },
     fetch: async (input, init) => {
       const response = await POST(new Request(String(input), init) as never);
       // Browser fetch aborts response reading independently of the server's drain.

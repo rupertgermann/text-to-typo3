@@ -213,7 +213,9 @@ export function ChatInterface({
   });
 
   const isLoading = status === "submitted" || status === "streaming";
-  const isBusy = isLoading || preparing;
+  const isBusy = isLoading || preparing || savingAutoApproveWrites;
+  // The SDK keeps the original transport, so pass the displayed choice with each turn.
+  const turnOptions = useMemo(() => ({ body: { autoApproveWrites } }), [autoApproveWrites]);
   const lastTranscriptMessage = messages[messages.length - 1];
   const pendingApprovals = useMemo(
     () => derivePendingApprovals(messages),
@@ -336,7 +338,7 @@ export function ChatInterface({
         await sendMessage({
           parts: [...(text ? [{ type: "text" as const, text }] : []), ...files],
           messageId: currentEditingMessageId,
-        });
+        }, turnOptions);
         return;
       }
 
@@ -344,11 +346,11 @@ export function ChatInterface({
         await sendMessage({
           text: currentText.trim(),
           ...(files.length > 0 ? { files } : {}),
-        });
+        }, turnOptions);
         return;
       }
 
-      await sendMessage({ files });
+      await sendMessage({ files }, turnOptions);
     } catch (sendError) {
       setComposerError(
         sendError instanceof Error ? sendError.message : "Failed to send message",
@@ -384,7 +386,7 @@ export function ChatInterface({
     await sendMessage({
       parts: lastUserMessage.parts,
       messageId: lastUserMessage.id,
-    });
+    }, turnOptions);
   };
 
   const regenerateMessage = async (messageId: string) => {
@@ -393,11 +395,12 @@ export function ChatInterface({
       regenerating: true,
       messages, input, attachments, editingMessageId,
     };
-    await regenerate({ messageId });
+    await regenerate({ messageId, ...turnOptions });
   };
 
   const toggleAutoApproveWrites = async () => {
     if (submissionPending.current || isLoading) return;
+    submissionPending.current = true;
     const nextValue = !autoApproveWrites;
     setSavingAutoApproveWrites(true);
     setComposerError(null);
@@ -421,7 +424,7 @@ export function ChatInterface({
       const updated = await response.json() as {
         auto_approve_writes?: number | null;
       };
-      setAutoApproveWrites(Boolean(updated.auto_approve_writes));
+      setAutoApproveWrites(updated.auto_approve_writes === 1);
     } catch (toggleError) {
       setComposerError(
         toggleError instanceof Error
@@ -429,6 +432,7 @@ export function ChatInterface({
           : "Failed to update auto-approve setting",
       );
     } finally {
+      submissionPending.current = false;
       setSavingAutoApproveWrites(false);
     }
   };
@@ -444,9 +448,9 @@ export function ChatInterface({
   const handleToolApprovalResponse = useCallback(
     (approval: { approved: boolean; id: string; reason?: string }) => {
       if (submissionPending.current || isLoading) return;
-      void addToolApprovalResponse(approval);
+      void addToolApprovalResponse({ ...approval, options: turnOptions });
     },
-    [addToolApprovalResponse, isLoading],
+    [addToolApprovalResponse, isLoading, turnOptions],
   );
 
   const jumpToPendingApproval = useCallback((toolCallId: string) => {
@@ -525,7 +529,8 @@ export function ChatInterface({
               variant={autoApproveWrites ? "default" : "outline"}
               className={autoApproveWrites ? "" : "bg-card/80"}
               onClick={() => void toggleAutoApproveWrites()}
-              disabled={savingAutoApproveWrites || isBusy}
+              aria-pressed={autoApproveWrites}
+              disabled={isBusy}
             >
               {savingAutoApproveWrites ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
