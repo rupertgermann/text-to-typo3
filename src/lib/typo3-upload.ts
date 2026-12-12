@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { ReadableStream } from "node:stream/web";
+import { tryAcquireConversation } from "@/lib/conversation-admission";
+import { saveUploadOutcome } from "@/lib/typo3-upload-history";
 import { getEnv } from "@/lib/env";
 
 const MAX_ACTIVE_GRANTS = 256;
@@ -34,7 +36,7 @@ type UploadGrant = UploadScope & {
   inProgress: boolean;
 };
 
-type UploadReceipt = { uid: number; fileName: string; publicUrl?: string };
+export type UploadReceipt = { uid: number; fileName: string; publicUrl?: string };
 
 type UploadFailure =
   | "upload_unavailable"
@@ -88,14 +90,20 @@ function isFileName(value: unknown): value is string {
     && value !== "." && value !== ".." && !/[\\/\p{Cc}]/u.test(value);
 }
 
+function containsUploadSecret(value: string, token: string) {
+  // Tokens and the upload path are ASCII, even when escaped in a URL or file name.
+  const decoded = value.replace(/%([a-f0-9]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return decoded.includes(token) || /\/mcp_upload(?:[/?#]|$)/i.test(decoded);
+}
+
 export function registerTypo3Upload({ userId, conversationId, uploadUrl, uploadToken, fileName, targetFolder, validUntil }: NewUpload) {
   const url = validateUploadEndpoint(uploadUrl);
   const now = Date.now();
   const expiresAt = Math.min(Date.parse(validUntil), now + MAX_GRANT_LIFETIME_MS);
   if (!url || !Number.isFinite(expiresAt) || expiresAt <= now
     || !/^[A-Za-z0-9._~+/=-]{1,256}$/.test(uploadToken)
-    || (fileName !== null && (!isFileName(fileName) || fileName.includes(uploadToken)))
-    || !targetFolder || targetFolder.length > 1024 || targetFolder.includes(uploadToken)) return null;
+    || (fileName !== null && (!isFileName(fileName) || containsUploadSecret(fileName, uploadToken)))
+    || !targetFolder || targetFolder.length > 1024 || containsUploadSecret(targetFolder, uploadToken)) return null;
 
   for (const [id, grant] of grants) {
     if (grant.expiresAt <= now) grants.delete(id);
@@ -132,14 +140,16 @@ async function readReceipt(response: IncomingMessage, grant: UploadGrant): Promi
   const data: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if (typeof data !== "object" || data === null
     || !("uid" in data) || typeof data.uid !== "number" || !Number.isSafeInteger(data.uid) || data.uid <= 0
-    || !("fileName" in data) || !isFileName(data.fileName) || data.fileName.includes(grant.token)) {
+    || !("fileName" in data) || !isFileName(data.fileName) || containsUploadSecret(data.fileName, grant.token)) {
     throw new Error("Invalid TYPO3 upload response");
   }
 
   const file: UploadReceipt = { uid: data.uid, fileName: data.fileName };
-  if ("publicUrl" in data && typeof data.publicUrl === "string" && !data.publicUrl.includes(grant.token)) {
+  if ("publicUrl" in data && typeof data.publicUrl === "string") {
     const url = asHttpUrl(data.publicUrl);
-    if (url?.origin === grant.url.origin && !url.search && !url.hash) file.publicUrl = url.href;
+    if (url?.origin === grant.url.origin && !url.search && !url.hash && !containsUploadSecret(url.href, grant.token)) {
+      file.publicUrl = url.href;
+    }
   }
   return { kind: "uploaded", file };
 }
@@ -206,6 +216,8 @@ export async function forwardTypo3Upload({
   }
 
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(UPLOAD_DEADLINE_MS)]);
+  const release = tryAcquireConversation(userId, conversationId, "upload");
+  if (!release) return { kind: "failed", code: "upload_unavailable" };
   grant.inProgress = true;
   let directory: string | undefined;
   let dispatched = false;
@@ -231,15 +243,27 @@ export async function forwardTypo3Upload({
       return { kind: "failed", code: "upload_unavailable" };
     }
     signal.throwIfAborted();
+    // A disconnect after dispatch must never leave a reusable chooser or claim no file was sent.
+    if (!saveUploadOutcome(conversationId, id, "unknown")) {
+      return { kind: "failed", code: "upload_unavailable" };
+    }
     grants.delete(id);
     dispatched = true;
-    return await putFile(grant, name, path, bytes, signal);
+    const result = await putFile(grant, name, path, bytes, signal);
+    if (result.kind === "uploaded" && !saveUploadOutcome(conversationId, id, result.file)) {
+      return { kind: "failed", code: "typo3_upload_unknown" };
+    }
+    if (result.kind === "failed" && result.code === "typo3_upload_rejected") {
+      saveUploadOutcome(conversationId, id, "rejected");
+    }
+    return result;
   } catch (error) {
     const code = error instanceof InvalidUpload ? error.code : dispatched
       ? "typo3_upload_unknown" : "invalid_upload_body";
     return { kind: "failed", code };
   } finally {
     grant.inProgress = false;
+    release();
     if (directory) {
       await rm(directory, { recursive: true, force: true }).catch(() => {
         console.error("Could not remove temporary TYPO3 upload");

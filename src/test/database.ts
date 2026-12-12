@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { migrateDatabase } from "@/lib/db/migrate";
 import { db, resetDatabaseForTests } from "@/lib/db";
 
 export type TestDatabase = {
@@ -16,7 +15,6 @@ export function setupTestDatabase(): TestDatabase {
 
   process.env.DATABASE_PATH = databasePath;
   resetDatabaseForTests();
-  migrateDatabase();
 
   return {
     databasePath,

@@ -49,8 +49,8 @@ The project is released under the MIT license.
 
 ### App runtime
 
-- Node.js 20+
-- pnpm
+- Node.js 24+ (`nvm use` reads `.nvmrc`)
+- pnpm 10 (pinned via `packageManager`; npm cannot install into this pnpm `node_modules`)
 
 ### TYPO3 scaffold workflow
 
@@ -197,7 +197,7 @@ pnpm db:studio
 - `pnpm db:migrate`: runs Drizzle migrations.
 - `pnpm db:studio`: opens Drizzle Studio for local database inspection.
 
-Database commands load Next.js environment files, including `.env.local`, so `DATABASE_PATH` selects the same database as the app. Exported environment variables take precedence.
+Database commands load Next.js environment files, including `.env.local`, and default to development when `NODE_ENV` is unset. Set `NODE_ENV=production` explicitly to use production settings. An exported `DATABASE_PATH` takes precedence over all environment files.
 
 ## Core User Flows
 
@@ -342,11 +342,10 @@ pnpm scaffold --help
 - Checks that `ddev`, `composer`, and `php` are available.
 - Configures a TYPO3 DDEV project.
 - Installs TYPO3 base distribution and `hn/typo3-mcp-server`.
-- Creates generated credentials and writes `.env.local`.
-- Persists scaffold state under `typo3-instance/.codex-scaffold/`.
-- Writes a human-readable scaffold summary with follow-up guidance.
-- Re-running the command on an already scaffolded project exits cleanly.
-- `--force` refreshes generated artifacts and rewrites scaffold-managed files.
+- Saves admin, editor and OAuth credentials in `typo3-instance/.ddev/.codex-scaffold.json` before provisioning. Once Composer creates the project, the CLI moves them to `typo3-instance/.codex-scaffold/state.json`. The CLI prints the file location. Keep this file, `summary.md` and `.env.local` private. The CLI creates them with owner-only permissions.
+- After a failure, check the failed step for partial changes, correct the problem and rerun the same command with the same hooks. The CLI resumes at that step using the saved credentials.
+- After setup completes, rerunning `pnpm scaffold` restores missing files. Use `pnpm scaffold --force` to rewrite the summary and the managed settings in `.env.local` from saved state. Other app settings stay intact. Neither command reruns provisioning or hooks.
+- Use `--dry-run` to preview the plan without writing files or running commands.
 
 ### Help output
 

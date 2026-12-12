@@ -1,7 +1,7 @@
 import { defineConfig } from "drizzle-kit";
 import { loadEnvConfig } from "@next/env";
 
-loadEnvConfig(process.cwd(), process.env.NODE_ENV === "development");
+loadEnvConfig(process.cwd(), process.env.NODE_ENV !== "production");
 
 export default defineConfig({
   schema: "./src/lib/db/schema.ts",

@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fetchOpenAICompatibleModels,
+  fetchOpenAIModels,
   getModelContextWindowLabel,
   getModelContextWindowShortLabel,
   getSelectedModelSummary,
-  listOpenAIModels,
 } from "./models";
 
 afterEach(() => {
@@ -48,6 +48,18 @@ describe("selected model summary", () => {
       id: "gpt-6.2-sol",
       name: "gpt 6.2 sol",
       providerName: "LM Studio",
+    });
+  });
+
+  it("keeps a saved local selection labeled LM Studio when its URL is missing", () => {
+    expect(getSelectedModelSummary({
+      modelId: "gpt-6.2-sol", lmstudioModelId: "gpt-6.2-sol", lmstudioBaseUrl: null,
+    }).providerName).toBe("LM Studio");
+  });
+
+  it("labels hosted models even when the saved ID is no longer in the curated list", () => {
+    expect(getSelectedModelSummary({ modelId: "older-openai-id" })).toMatchObject({
+      id: "older-openai-id", providerName: "OpenAI",
     });
   });
 
@@ -100,7 +112,7 @@ describe("OpenAI model catalog filtering", () => {
       }),
     );
 
-    const models = await listOpenAIModels("test-key");
+    const models = await fetchOpenAIModels("test-key");
 
     expect(seenSignals).toEqual([expect.any(AbortSignal)]);
     expect(models.map((model) => model.id)).toEqual([

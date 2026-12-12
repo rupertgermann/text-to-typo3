@@ -72,22 +72,9 @@ export default async function ConversationPage({
               </span>
             </div>
             <ThemeToggle />
-            <div
-              className="hidden h-9 max-w-72 items-center gap-2 rounded-full border border-border/70 bg-card/80 px-3 text-sm md:flex"
-              title={selectedModel.id}
-            >
-              <span className="shrink-0 text-[11px] uppercase tracking-wide text-muted-foreground">
-                Model
-              </span>
-              <span className="truncate font-semibold">{selectedModel.name}</span>
-              {selectedModel.providerName ? (
-                <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
-                  {selectedModel.providerName}
-                </span>
-              ) : null}
-            </div>
             <SettingsModal
               displayName={user.display_name}
+              initialModel={selectedModel}
               typo3BaseUrl={env.TYPO3_BASE_URL || "Not configured"}
             />
             <a href={`/api/conversations/${id}/export`}>
@@ -96,7 +83,7 @@ export default async function ConversationPage({
               </Button>
             </a>
             <form action="/api/auth/logout">
-              <Button variant="outline" size="sm" className="h-9">
+              <Button type="submit" variant="outline" size="sm" className="h-9">
                 Logout
               </Button>
             </form>

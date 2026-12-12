@@ -1,14 +1,27 @@
-import type { ModelMessage, ToolResultPart } from "ai";
+import type { ModelMessage, ToolResultPart, ToolSet } from "ai";
 
 export const DEFAULT_CONTEXT_WINDOW_TOKENS = 16000;
-const DEFAULT_RESERVED_OUTPUT_TOKENS = 2048;
+const MAX_OUTPUT_TOKENS = 4096;
 const DEFAULT_CHARS_PER_TOKEN = 4;
+// Vision costs vary by provider and resolution. Base64 length measures transport size.
+const ESTIMATED_IMAGE_TOKENS = 512;
 const SAFETY_MARGIN = 0.85;
 const CONDENSED_TOOL_OUTPUT_MAX_CHARS = 600;
+
+export const CONTEXT_WINDOW_EXCEEDED =
+  "This request and its tool results exceed the model's context window. Shorten your request, ask for fewer records, or select a model with a larger context window.";
+
+export class ContextBudgetError extends Error {
+  constructor() {
+    super(CONTEXT_WINDOW_EXCEEDED);
+  }
+}
 
 type ContextBudgetOptions = {
   contextWindow?: number | null;
   reservedOutputTokens?: number;
+  system?: string;
+  tools?: ToolSet;
 };
 
 type CondensibleToolOutput = {
@@ -26,9 +39,24 @@ export function resolveContextWindow(
     : DEFAULT_CONTEXT_WINDOW_TOKENS;
 }
 
+export function getMaxOutputTokens(contextWindow: number | null | undefined): number {
+  return Math.min(MAX_OUTPUT_TOKENS, Math.ceil(resolveContextWindow(contextWindow) / 8));
+}
+
 export function estimateModelMessageTokens(messages: ModelMessage[]): number {
-  const serialized = JSON.stringify(messages);
-  return Math.ceil(serialized.length / DEFAULT_CHARS_PER_TOKEN) + messages.length * 4;
+  let imageTokens = 0;
+  const serialized = JSON.stringify(messages.map((message) => {
+    if (message.role !== "user" || !Array.isArray(message.content)) return message;
+    const content = message.content.map((part) => {
+      if (part.type === "image" || (part.type === "file" && part.mediaType.startsWith("image/"))) {
+        imageTokens += ESTIMATED_IMAGE_TOKENS;
+        return { type: part.type };
+      }
+      return part;
+    });
+    return { ...message, content };
+  }));
+  return Math.ceil(serialized.length / DEFAULT_CHARS_PER_TOKEN) + messages.length * 4 + imageTokens;
 }
 
 export function budgetModelMessages(
@@ -36,12 +64,18 @@ export function budgetModelMessages(
   options: ContextBudgetOptions,
 ): ModelMessage[] {
   const contextWindow = resolveContextWindow(options.contextWindow);
-  const reservedOutputTokens =
-    options.reservedOutputTokens ?? DEFAULT_RESERVED_OUTPUT_TOKENS;
-  const availableTokens = Math.max(
-    1,
-    Math.floor(contextWindow * SAFETY_MARGIN) - reservedOutputTokens,
+  const reservedOutputTokens = Math.min(
+    options.reservedOutputTokens ?? MAX_OUTPUT_TOKENS,
+    getMaxOutputTokens(contextWindow),
   );
+  const systemTokens = options.system
+    ? estimateModelMessageTokens([{ role: "system", content: options.system }])
+    : 0;
+  const toolTokens = options.tools
+    ? Math.ceil(JSON.stringify(options.tools).length / DEFAULT_CHARS_PER_TOKEN)
+    : 0;
+  const availableTokens =
+    Math.floor(contextWindow * SAFETY_MARGIN) - reservedOutputTokens - systemTokens - toolTokens;
 
   if (estimateModelMessageTokens(messages) <= availableTokens) {
     return messages;
@@ -56,7 +90,7 @@ export function budgetModelMessages(
 
     const dropped = dropOldestCompleteTurn(budgeted);
     if (!dropped) {
-      break;
+      throw new ContextBudgetError();
     }
 
     budgeted = dropped;

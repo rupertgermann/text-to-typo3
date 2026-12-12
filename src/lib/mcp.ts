@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import { jsonSchema, tool, type ToolSet } from "ai";
+import { jsonSchema, tool, type ToolSet, type ToolUIPart } from "ai";
 import { getChangeTarget, getMcpOutputMeta, hasUnknownWriteOutcome, unknownWriteResult, type ChangeTarget } from "@/lib/mcp-outcome";
 import {
   containsUploadTicket, getMcpRecordContent, getMcpResultData, isRecord, localUploadResult,
@@ -92,12 +92,17 @@ class McpRpcError extends Error {
 }
 
 // One exchange owns this queue, so cached tools never share recovery state.
-export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadScope) {
+export function createMcpExecution(
+  signal?: AbortSignal,
+  uploadScope?: UploadScope,
+  recordWrite?: (part: Extract<ToolUIPart, { state: "output-available" }>) => void,
+) {
   let uncertain = false;
+  let checkpointFailed = false;
   let pendingUpload = false;
   let queue = Promise.resolve();
   return {
-    hasUnknownOutcome: () => uncertain,
+    hasUnknownOutcome: () => uncertain || checkpointFailed,
     hasPendingUpload: () => pendingUpload,
     wrap: (tools: ToolSet, readToolNames: string[]): ToolSet => Object.fromEntries(
       Object.entries(tools).map(([name, definition]) => {
@@ -109,6 +114,7 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
           execute: (input, options) => {
             const result = queue.then(async () => {
               if (signal?.aborted) return stoppedWriteResult(changeTarget);
+              if (checkpointFailed) return failedCheckpointResult(changeTarget);
               if (uncertain || pendingUpload) return {
                 isError: true,
                 content: [{ type: "text", text: uncertain
@@ -116,14 +122,33 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
                   : "Waiting for the local file upload before making further TYPO3 changes." }],
                 _meta: { operation: "write", outcome: "blocked", changeTarget },
               };
-              const output = await execute(input, {
-                ...options,
-                experimental_context: uploadScope,
-                abortSignal: signal && options.abortSignal ? AbortSignal.any([signal, options.abortSignal]) : signal ?? options.abortSignal,
-              });
-              uncertain ||= hasUnknownWriteOutcome(output);
-              pendingUpload ||= getMcpOutputMeta(output)?.outcome === "pending";
-              return output;
+              const call = {
+                type: `tool-${name}` as const,
+                state: "output-available" as const,
+                toolCallId: options.toolCallId,
+                input,
+              };
+              // An interrupted process must leave a non-replayable result even if the reply is lost.
+              try {
+                recordWrite?.({ ...call, output: unknownWriteResult(changeTarget) });
+              } catch {
+                checkpointFailed = true;
+                return failedCheckpointResult(changeTarget);
+              }
+              try {
+                const output = await execute(input, {
+                  ...options,
+                  experimental_context: uploadScope,
+                  abortSignal: signal && options.abortSignal ? AbortSignal.any([signal, options.abortSignal]) : signal ?? options.abortSignal,
+                });
+                recordWrite?.({ ...call, output });
+                uncertain ||= hasUnknownWriteOutcome(output);
+                pendingUpload ||= getMcpOutputMeta(output)?.outcome === "pending";
+                return output;
+              } catch {
+                uncertain = true;
+                return unknownWriteResult(changeTarget);
+              }
             });
             queue = result.then(() => undefined, () => undefined);
             return result;
@@ -131,6 +156,14 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
         } satisfies ToolSet[string]];
       }),
     ),
+  };
+}
+
+function failedCheckpointResult(changeTarget?: ChangeTarget) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: "Not executed because the TYPO3 write could not be saved in this conversation." }],
+    _meta: { operation: "write", outcome: "blocked", changeTarget },
   };
 }
 
@@ -166,12 +199,7 @@ export function getMcpAuthorization(accessToken: string): Record<string, string>
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-function buildBackendRecordUrl(output: unknown): string | null {
-  if (!output || typeof output !== "object") {
-    return null;
-  }
-
-  const record = output as Record<string, unknown>;
+function getRecordIdentity(record: Record<string, unknown>) {
   const table =
     typeof record.table === "string"
       ? record.table
@@ -181,13 +209,15 @@ function buildBackendRecordUrl(output: unknown): string | null {
           ? record.recordTable
           : null;
 
-  const uidValue =
-    record.uid ??
-    record.id ??
-    record.recordUid ??
-    record.workspaceUid ??
-    record.newUid;
+  if (record.action === "translate") return { table, uid: record.translationUid };
 
+  // A generic id identifies a record only when paired with its table.
+  const uid = record.uid ?? (table ? record.id : undefined) ?? record.recordUid ?? record.workspaceUid ?? record.newUid;
+  return { table, uid };
+}
+
+function buildBackendRecordUrl(record: Record<string, unknown>): string | null {
+  const { table, uid: uidValue } = getRecordIdentity(record);
   const uid = typeof uidValue === "number" || typeof uidValue === "string"
     ? String(uidValue)
     : null;
@@ -222,6 +252,27 @@ function uploadHasSource(input: unknown): boolean {
   return Boolean(asUploadUrl(input)) || (isRecord(input) && typeof input.content === "string" && input.content !== "");
 }
 
+function writeTableOutcome(result: Record<string, unknown>, data: Record<string, unknown>) {
+  if (result.isError === true || data.isError === true || result.success === false || data.success === false) {
+    // Inline validation can fail after TYPO3 creates the parent. Generic
+    // "Invalid input" and "Validation failed" errors are not safe to retry.
+    const first = Array.isArray(data.content) ? data.content[0] : undefined;
+    const reason = data.message ?? data.error ?? (isRecord(first) ? first.text : undefined);
+    const rejected = typeof reason === "string" && (
+      /^(?:Validation error|Operation vetoed|Permission denied):/i.test(reason) ||
+      /^(?:Missing|Invalid) (?:required )?(?:title|field|parameter|action|argument)\b/i.test(reason) ||
+      /^(?:Invalid input|Validation failed): (?:Action|Table name|Page ID \(pid\)|Record UID|Data|sys_language_uid) is required\b/i.test(reason)
+    );
+    return rejected ? "rejected" : "unknown";
+  }
+  if (result.error || data.error) return "unknown";
+
+  // A successful MCP exchange alone does not confirm a TYPO3 record change.
+  const { uid } = getRecordIdentity(data);
+  const id = typeof uid === "string" && /^[1-9]\d*$/.test(uid) ? Number(uid) : uid;
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? "confirmed" : "unknown";
+}
+
 function normalizeMcpOutput({
   name, operation, result, input, uploadScope, autoApproved,
 }: {
@@ -235,6 +286,9 @@ function normalizeMcpOutput({
   const changeTarget = getChangeTarget(name);
   const approval = operation === "write" && autoApproved ? "auto-approved" : undefined;
   const data = getMcpResultData(result);
+
+  const outcome = operation === "write" && name === "WriteTable" ? writeTableOutcome(result, data) : undefined;
+  if (outcome === "unknown") return unknownWriteResult(changeTarget);
 
   if (name === "UploadFile") {
     const hasSource = uploadHasSource(input);
@@ -258,7 +312,9 @@ function normalizeMcpOutput({
   const { output, recordLinks } = getMcpRecordContent(result, name);
   return {
     ...(isRecord(output) ? output : {}),
+    ...(outcome === "rejected" ? { isError: true } : {}),
     _meta: {
+      ...(outcome ? { outcome } : {}),
       operation,
       changeTarget,
       approval,

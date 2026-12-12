@@ -8,10 +8,11 @@ import {
   streamText,
   type UIMessage,
   isToolUIPart,
+  getToolName,
 } from "ai";
 import type { AuthenticatedUserContext } from "@/lib/auth";
 import { apiError, badRequest, notFound, upstreamError } from "@/lib/api-route";
-import { getAgentLoopMaxSteps, getAgentLoopStepOptions } from "@/lib/agent-loop-policy";
+import { getAgentLoopMaxSteps, getAgentLoopStepOptions, isSuccessfulWriteResult } from "@/lib/agent-loop-policy";
 import { getChatErrorMessage } from "@/lib/chat-errors";
 import {
   deserializeMessageParts,
@@ -29,9 +30,10 @@ import {
 import { addWebSearchTool } from "@/lib/chat-tools";
 import {
   createModelTitleGenerator,
+  createWriteCheckpoint,
   persistResponseMessage,
 } from "@/lib/chat-turn-persistence";
-import { budgetModelMessages } from "@/lib/context-budget";
+import { budgetModelMessages, ContextBudgetError, getMaxOutputTokens } from "@/lib/context-budget";
 import { tryAcquireConversation } from "@/lib/conversation-admission";
 import { db } from "@/lib/db";
 import { messages } from "@/lib/db/schema";
@@ -66,14 +68,18 @@ Use Web Search when a request depends on current public information, external fa
 
 export async function streamChatExchange({
   auth,
+  autoApproveWrites,
   conversationId,
+  expectedLastMessageId,
   messageId,
-  signal,
+  signal: requestSignal,
   trigger,
   uiMessages,
 }: {
   auth: AuthenticatedUserContext;
+  autoApproveWrites: boolean;
   conversationId: string;
+  expectedLastMessageId?: string;
   messageId?: string;
   signal?: AbortSignal;
   trigger: ChatTurnTrigger;
@@ -92,28 +98,44 @@ export async function streamChatExchange({
     const userId = auth.user.id;
     const env = getEnv();
 
-    let turn;
-    try {
-      turn = await resolveChatTurn({
-        conversationId,
-        messageId,
-        trigger,
-        uiMessages,
-        userId,
-        accessToken: auth.accessToken,
-      });
-    } catch (error) {
-      if (error instanceof ChatTurnResolutionError) {
-        if (error.status === 409) {
-          return apiError("completed_tool_results", error.message, 409);
-        }
-        return error.status === 404
-          ? notFound(error.message)
-          : badRequest(error.message);
-      }
-
-      throw error;
+    const turn = await resolveChatTurn({
+      conversationId,
+      expectedLastMessageId,
+      messageId,
+      trigger,
+      uiMessages,
+      userId,
+      accessToken: auth.accessToken,
+    });
+    if (turn.retireEarlierApproval) {
+      turn.claimApproval?.("Earlier write proposals were denied after the conversation moved on.");
+      return new Response(null, { status: 204 });
     }
+
+    const retireApproval = (reason: string) => {
+      const deniedIds = turn.claimApproval?.(reason) ?? [];
+      return createUIMessageStreamResponse({
+        stream: createUIMessageStream({
+          originalMessages: uiMessages,
+          execute: ({ writer }) => {
+            for (const toolCallId of deniedIds) writer.write({ type: "tool-output-denied", toolCallId });
+            const id = crypto.randomUUID();
+            writer.write({ type: "text-start", id });
+            writer.write({ type: "text-delta", id, delta: reason });
+            writer.write({ type: "text-end", id });
+          },
+        }),
+      });
+    };
+    // A validated denial can be saved locally even if the model cannot continue.
+    const decisions = turn.continuation?.parts.flatMap((part) =>
+      isToolUIPart(part) && part.state === "approval-responded" ? [part.approval.approved] : [],
+    ) ?? [];
+    const allDenied = decisions.length > 0 && !decisions.includes(true);
+    const mcpSetupFailure = (error: unknown) => {
+      const message = getChatErrorMessage(error, "mcp");
+      return allDenied ? retireApproval(`Write proposals denied. ${message}`) : upstreamError(message);
+    };
 
     const nativeApprovalNames = turn.nativeApprovalNames;
     const nativeContinuation = nativeApprovalNames.length > 0;
@@ -124,53 +146,54 @@ export async function streamChatExchange({
           ? null
           : await listMcpToolNamesByOperation({ accessToken: auth.accessToken });
         if (!catalog || catalog.write.includes("UploadFile")) {
-          const reason = "Send the TYPO3 request again in a new message to create a fresh approval.";
-          const deniedIds = turn.claimApproval?.(reason) ?? [];
-          return createUIMessageStreamResponse({
-            stream: createUIMessageStream({
-              originalMessages: uiMessages,
-              execute: ({ writer }) => {
-                for (const toolCallId of deniedIds) writer.write({ type: "tool-output-denied", toolCallId });
-                const id = crypto.randomUUID();
-                writer.write({ type: "text-start", id });
-                writer.write({ type: "text-delta", id, delta: reason });
-                writer.write({ type: "text-end", id });
-              },
-            }),
-          });
+          return retireApproval("Send the TYPO3 request again in a new message to create a fresh approval.");
         }
         nativeReadToolNames = catalog.read;
       } catch (error) {
         if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
-        return upstreamError(getChatErrorMessage(error, "mcp"));
+        return mcpSetupFailure(error);
       }
     }
 
     const userSettings = await getResolvedUserSettings(userId);
+    const providerFailure = new AbortController();
+    const signal = requestSignal
+      ? AbortSignal.any([requestSignal, providerFailure.signal])
+      : providerFailure.signal;
     let providerResolution;
     try {
       providerResolution = resolveChatProvider({
         envOpenAiApiKey: env.OPENAI_API_KEY,
         settings: userSettings,
+        signal,
       });
     } catch (error) {
       if (error instanceof ChatProviderResolutionError) {
-        return badRequest(error.message);
+        if (allDenied) return retireApproval(`Write proposals denied. ${error.message}`);
+        // The composer restores an unsent local draft. Other failures offer Retry on a saved message.
+        if (error.code !== "missing_lm_studio_url") turn.newSubmission?.save();
+        return badRequest(error.message, error.code);
       }
 
       throw error;
     }
 
     const maxSteps = getAgentLoopMaxSteps();
-    const requireWriteApproval = !Boolean(turn.conversation.auto_approve_writes);
+    const requireWriteApproval = !autoApproveWrites || turn.conversation.auto_approve_writes !== 1;
 
     const uploadScope = { userId, conversationId };
-    const execution = createMcpExecution(signal, uploadScope);
+    // The SDK handles approvals before the first model step, outside its step history.
+    let writeResolved = decisions.includes(false);
+    const execution = createMcpExecution(signal, uploadScope, (receipt) => {
+      checkpoint.record(receipt);
+      writeResolved ||= isSuccessfulWriteResult({ toolName: getToolName(receipt), output: receipt.output });
+    });
+    if (nativeContinuation && providerResolution.providerKind !== "openai") {
+      if (allDenied) return retireApproval("Write proposals denied. You can send a new message.");
+      return badRequest("Continue the saved approval with an OpenAI model.");
+    }
     let tools;
     try {
-      if (nativeContinuation && providerResolution.providerKind !== "openai") {
-        return badRequest("Continue the saved approval with an OpenAI model.");
-      }
       tools = nativeContinuation
         ? {
             typo3: providerResolution.provider.tools.mcp({
@@ -188,31 +211,25 @@ export async function streamChatExchange({
             execution,
           });
     } catch (error) {
-      if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
-      return upstreamError(getChatErrorMessage(error, "mcp"));
+      turn.newSubmission?.save();
+      return mcpSetupFailure(error);
     }
 
     if (!nativeContinuation) tools = addWebSearchTool({ providerResolution, tools });
 
-    if (signal?.aborted) return new Response(null, { status: 204 });
-
-    try {
-      turn.claimApproval?.();
-    } catch (error) {
-      if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
-      throw error;
-    }
+    if (signal.aborted) return new Response(null, { status: 204 });
 
     const dbMessages = await db.query.messages.findMany({
       where: eq(messages.conversation_id, conversationId),
       orderBy: [asc(messages.created_at)],
     });
 
+    const replacement = turn.continuation ?? turn.historyChange?.userMessage;
     const originalMessages: UIMessage[] = dbMessages
       .filter((msg) => !turn.historyChange?.removeMessageIds.includes(msg.id))
       .map((msg) =>
-        turn.historyChange?.userMessage?.id === msg.id
-          ? turn.historyChange.userMessage
+        replacement?.id === msg.id
+          ? replacement
           : {
               id: msg.id,
               role: msg.role as UIMessage["role"],
@@ -222,6 +239,9 @@ export async function streamChatExchange({
             },
       );
 
+    if (turn.newSubmission) originalMessages.push(turn.newSubmission.message);
+
+    const checkpoint = createWriteCheckpoint(turn);
     const modelInputMessages = prepareMessagesForModelInput(originalMessages);
     const modelMessages = await convertToModelMessages(
       modelInputMessages.map((message) => ({
@@ -230,26 +250,37 @@ export async function streamChatExchange({
       })),
     );
 
-    const budgetedModelMessages = budgetModelMessages(modelMessages, {
-      contextWindow: providerResolution.contextWindow,
-      reservedOutputTokens: 4096,
-    });
+    const system = [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n");
+    const contextBudget = { contextWindow: providerResolution.contextWindow, system, tools };
+    let budgetedModelMessages;
+    try {
+      budgetedModelMessages = budgetModelMessages(modelMessages, contextBudget);
+    } catch (error) {
+      if (!(error instanceof ContextBudgetError)) throw error;
+      return allDenied
+        ? retireApproval("Write proposals denied. This turn exceeds the model's context window. You can send a new message.")
+        : badRequest(error.message, "context_window_exceeded");
+    }
+    if (signal.aborted) return new Response(null, { status: 204 });
+    turn.newSubmission?.save();
+    turn.claimApproval?.();
 
-    const nativeApprovedParts = nativeContinuation
-      ? originalMessages.filter((message) => message.id === turn.continuationAssistantMessageId).flatMap((message) => message.parts).filter(
+    const nativeApprovedParts = nativeContinuation && turn.continuation
+      ? turn.continuation.parts.filter(
           (part) => part.type === "dynamic-tool" && part.toolName.startsWith("mcp.") &&
             part.state === "approval-responded" && part.approval.approved,
         )
       : [];
-    if (signal?.aborted) return new Response(null, { status: 204 });
 
     // Stop new work without aborting the SDK stream that records dispatched writes.
     const result = streamText({
       model: providerResolution.model,
       maxRetries: 0,
-      system: [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n"),
+      maxOutputTokens: getMaxOutputTokens(providerResolution.contextWindow),
+      system,
       messages: budgetedModelMessages,
-      stopWhen: [stepCountIs(nativeContinuation ? 1 : maxSteps), () => Boolean(signal?.aborted) || execution.hasUnknownOutcome()],
+      onError: ({ error }) => providerFailure.abort(error),
+      stopWhen: [stepCountIs(nativeContinuation ? 1 : maxSteps), () => signal.aborted || execution.hasUnknownOutcome()],
       tools,
       experimental_transform: () => new TransformStream({
         transform(chunk, controller) {
@@ -264,29 +295,32 @@ export async function streamChatExchange({
           }
         },
       }),
-      prepareStep: ({ stepNumber, steps }) => {
-        signal?.throwIfAborted();
-        return getAgentLoopStepOptions({
+      prepareStep: ({ stepNumber, steps, messages: stepMessages }) => {
+        signal.throwIfAborted();
+        const stepOptions = getAgentLoopStepOptions({
           isChatCompletionsPath: providerResolution.isChatCompletionsPath,
           userText: turn.userText,
           stepNumber,
           maxSteps,
           steps,
-          pendingUpload: execution.hasPendingUpload(),
+          toolsBlocked: execution.hasPendingUpload() || execution.hasUnknownOutcome(),
+          writeResolved,
         });
+        return { ...stepOptions, messages: budgetModelMessages(stepMessages, contextBudget) };
       },
     });
 
     let streamFailed = false;
     const handleError = (error: unknown) => {
       streamFailed = true;
+      if (error instanceof ContextBudgetError) return error.message;
       return getChatErrorMessage(error, "provider");
     };
     const stream = createUIMessageStream({
-      originalMessages: turn.continuationAssistantMessageId
+      originalMessages: turn.continuation
         ? originalMessages
         : undefined,
-      generateId: () => crypto.randomUUID(),
+      generateId: () => checkpoint.id,
       onError: handleError,
       execute: async ({ writer }) => {
         const completedCalls = new Set<string>();
@@ -314,17 +348,18 @@ export async function streamChatExchange({
         }
       },
       onFinish: async ({ responseMessage, isAborted }) => {
-        const failed = streamFailed || isAborted || signal?.aborted || responseMessage.parts.some(
+        const parts = checkpoint.merge(responseMessage.parts);
+        const failed = streamFailed || isAborted || signal.aborted || execution.hasUnknownOutcome() || parts.some(
           (part) => isToolUIPart(part) && part.state === "output-available" && hasUnknownWriteOutcome(part.output),
         );
         const tokenUsage = failed
           ? { inputTokens: null, outputTokens: null }
           : normalizeLanguageModelUsage(await result.totalUsage);
         const { titleGeneration } = await persistResponseMessage({
-          historyChange: failed ? null : turn.historyChange,
-          continuationAssistantMessageId: turn.continuationAssistantMessageId,
+          historyChange: failed ? null : checkpoint.historyChange,
+          continuationAssistantMessageId: checkpoint.savedId,
           conversation: turn.conversation,
-          responseMessage,
+          responseMessage: { ...responseMessage, parts },
           titleGenerator: failed
             ? undefined
             : createModelTitleGenerator(providerResolution.model),
@@ -345,6 +380,17 @@ export async function streamChatExchange({
     });
     streaming = true;
     return response;
+  } catch (error) {
+    if (error instanceof ChatTurnResolutionError) {
+      if (error.status === 409) {
+        return apiError(error.code ?? "completed_tool_results", error.message, 409);
+      }
+      return error.status === 404
+        ? notFound(error.message)
+        : badRequest(error.message);
+    }
+
+    throw error;
   } finally {
     if (!streaming) release();
   }

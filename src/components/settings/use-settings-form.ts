@@ -7,6 +7,9 @@ import {
 } from "@/lib/client-query";
 import { readApiErrorMessage } from "@/lib/api-client";
 import {
+  isLmStudioSelected,
+  MISSING_LM_STUDIO_URL,
+  normalizeProviderBaseUrl,
   type AvailableModel,
   type ProviderCatalog,
   type UserModelCatalog,
@@ -302,8 +305,12 @@ export function useSettingsForm({
     }
   }
 
+  const localSelected = isLmStudioSelected(selectedModelId, selectedLmStudioModelId);
+  const missingLocalUrl = localSelected && !lmstudioBaseUrl.trim();
+  const canSave = open && draftInitialized && !saving && !missingLocalUrl;
+
   async function handleSave() {
-    if (!open || !draftInitialized || savePending.current) {
+    if (!canSave || savePending.current) {
       return;
     }
 
@@ -486,12 +493,19 @@ export function useSettingsForm({
 
   return {
     addCustomProvider,
+    canSave,
     customModels,
     customProviderById,
     customProviderConnections,
-    customProviders,
+    customProviders: customProviders.map((provider) => {
+      const saved = settings?.customProviders.find(({ id }) => id === provider.id);
+      return {
+        ...provider,
+        hasApiKey: Boolean(saved?.hasApiKey && saved.baseUrl === normalizeProviderBaseUrl(provider.baseUrl)),
+      };
+    }),
     draftInitialized,
-    error: error ?? settingsError?.message ?? null,
+    error: missingLocalUrl ? MISSING_LM_STUDIO_URL : error ?? settingsError?.message ?? null,
     handleSave,
     lmStudioModels,
     lmStudioProvider,
@@ -506,9 +520,7 @@ export function useSettingsForm({
     refreshModels,
     removeCustomProvider,
     saving,
-    isLmStudioSelected: Boolean(
-      lmstudioBaseUrl.trim() && selectedModelId && selectedModelId === selectedLmStudioModelId,
-    ),
+    isLmStudioSelected: localSelected,
     selectedModelId,
     selectModel,
     setLmstudioBaseUrl,

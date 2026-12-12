@@ -3,6 +3,11 @@ import { db } from "@/lib/db";
 import { userSettings, type UserSettings } from "@/lib/db/schema";
 import { encrypt, decrypt } from "@/lib/crypto";
 import { getEnv } from "@/lib/env";
+import {
+  isLmStudioSelected,
+  MISSING_LM_STUDIO_URL,
+  normalizeProviderBaseUrl,
+} from "@/lib/models";
 
 export interface UserSettingsInput {
   modelId?: string | null;
@@ -108,18 +113,16 @@ function normalizeHttpBaseUrl(value: string | null | undefined): string {
     throw new UserSettingsValidationError("Custom provider base URL is required.");
   }
 
-  let url: URL;
-  try {
-    url = new URL(normalized);
-  } catch {
+  const url = normalizeProviderBaseUrl(normalized);
+  if (!url) {
     throw new UserSettingsValidationError("Custom provider base URL is not valid.");
   }
 
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
+  if (!url.startsWith("http://") && !url.startsWith("https://")) {
     throw new UserSettingsValidationError("Custom provider base URL must use HTTP or HTTPS.");
   }
 
-  return url.toString().replace(/\/+$/, "");
+  return url;
 }
 
 function makeProviderId(input: CustomProviderInput): string {
@@ -231,13 +234,15 @@ function normalizeCustomProviders(
     }
 
     const baseUrl = normalizeHttpBaseUrl(entry.baseUrl);
+    const saved = existingById.get(id);
+    const savedKey = saved?.baseUrl === baseUrl ? saved.apiKey : null;
     const normalizedApiKey =
       entry.apiKey === undefined
         ? undefined
         : normalizeNullableString(entry.apiKey);
     const nextApiKey =
       normalizedApiKey === undefined
-        ? existingById.get(id)?.apiKey ?? null
+        ? savedKey
         : normalizedApiKey
           ? encrypt(normalizedApiKey)
           : null;
@@ -304,7 +309,7 @@ function modelContextIdentity(settings: Pick<UserSettings,
   );
   const endpoint = provider
     ? ["custom", provider.baseUrl, provider.apiKey ? decrypt(provider.apiKey) : null]
-    : settings.lmstudio_base_url && settings.model_id === settings.lmstudio_model_id
+    : isLmStudioSelected(settings.model_id, settings.lmstudio_model_id)
       ? ["lmstudio", settings.lmstudio_base_url]
       : ["openai"];
   return JSON.stringify([settings.model_id, endpoint]);
@@ -337,6 +342,9 @@ export async function upsertUserSettings(
       input.lmstudioModelId === undefined
         ? existing?.lmstudio_model_id ?? null
         : normalizeNullableString(input.lmstudioModelId);
+    if (isLmStudioSelected(nextModelId, nextLmStudioModelId) && !nextLmStudioBaseUrl?.trim()) {
+      throw new UserSettingsValidationError(MISSING_LM_STUDIO_URL);
+    }
     const nextCustomProviders = normalizeCustomProviders(
       input.customProviders,
       existing?.custom_providers,

@@ -39,6 +39,8 @@ import {
   extractMessageText,
 } from "@/lib/chat-message-parts";
 import { readApiErrorMessage } from "@/lib/api-client";
+import { CONTEXT_WINDOW_EXCEEDED } from "@/lib/context-budget";
+import { MISSING_LM_STUDIO_URL } from "@/lib/models";
 import { revalidateClientQueries, serializeClientQueryKey } from "@/lib/client-query";
 import {
   starterPrompts,
@@ -52,7 +54,6 @@ import { derivePendingApprovals } from "@/lib/pending-approvals";
 import { deriveQueuedWorkspaceChanges } from "./tool-rendering";
 import {
   putTypo3File,
-  saveTypo3UploadReceipt,
   type Typo3Upload,
   type Typo3UploadControls,
   type UploadStatus,
@@ -186,7 +187,8 @@ export function ChatInterface({
     sendAutomaticallyWhen: shouldContinueAfterApproval,
     onError: (error) => {
       const draft = submittedDraftRef.current;
-      if (draft && isTurnConflict(error)) {
+      if (draft && shouldRestoreDraft(error)) {
+        if (isHistoryConflict(error)) shouldStickToBottomRef.current = true;
         setMessages(draft.messages);
         setInput(draft.input);
         setAttachments(draft.attachments);
@@ -213,8 +215,14 @@ export function ChatInterface({
   });
 
   const isLoading = status === "submitted" || status === "streaming";
-  const isBusy = isLoading || preparing;
+  const isBusy = isLoading || preparing || savingAutoApproveWrites;
+  // The SDK keeps the original transport, so pass the displayed choice with each turn.
+  const turnOptions = useMemo(() => ({ body: { autoApproveWrites } }), [autoApproveWrites]);
   const lastTranscriptMessage = messages[messages.length - 1];
+  // The SDK drops later messages before the transport sees an edit or retry.
+  const replacementOptions = {
+    body: { ...turnOptions.body, expectedLastMessageId: lastTranscriptMessage?.id },
+  };
   const pendingApprovals = useMemo(
     () => derivePendingApprovals(messages),
     [messages],
@@ -224,6 +232,11 @@ export function ChatInterface({
     [pendingApprovals],
   );
   const firstPendingApproval = pendingApprovals[0] ?? null;
+  const earlierProposal = firstPendingApproval && firstPendingApproval.message.id !== lastTranscriptMessage?.id
+    ? firstPendingApproval.message : null;
+  const approvalFailed = error && lastTranscriptMessage?.role === "assistant" &&
+    lastTranscriptMessage.parts.some((part) => isToolUIPart(part) && part.state === "approval-responded");
+  const canSend = !isBusy && !firstPendingApproval && !approvalFailed;
   const queuedWorkspaceChanges = useMemo(
     () => deriveQueuedWorkspaceChanges(messages, typo3BaseUrl),
     [messages, typo3BaseUrl],
@@ -235,7 +248,6 @@ export function ChatInterface({
     setUploadStatuses((current) => new Map(current).set(upload.id, { kind: "uploading" }));
     try {
       const status = await putTypo3File({ conversationId, upload, file });
-      if (status.kind === "complete") saveTypo3UploadReceipt(conversationId, upload.id, status.receipt);
       setUploadStatuses((current) => new Map(current).set(upload.id, status));
     } finally {
       activeUploads.current.delete(upload.id);
@@ -254,11 +266,10 @@ export function ChatInterface({
   }, [editingMessageId, isLoading]);
 
   const uploadControls = useMemo<Typo3UploadControls>(() => ({
-    conversationId,
     statuses: uploadStatuses,
     onUpload: (upload, file) => void uploadFile(upload, file),
     onUseFile: isBusy || editingMessageId ? undefined : useUploadedFile,
-  }), [conversationId, editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
+  }), [editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
 
   const handleTranscriptScroll = useCallback(() => {
     const viewport = transcriptViewportRef.current;
@@ -297,7 +308,7 @@ export function ChatInterface({
   };
 
   const handleSubmit = async () => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     const text = input.trim();
     if (!text && attachments.length === 0) return;
 
@@ -336,7 +347,7 @@ export function ChatInterface({
         await sendMessage({
           parts: [...(text ? [{ type: "text" as const, text }] : []), ...files],
           messageId: currentEditingMessageId,
-        });
+        }, replacementOptions);
         return;
       }
 
@@ -344,11 +355,11 @@ export function ChatInterface({
         await sendMessage({
           text: currentText.trim(),
           ...(files.length > 0 ? { files } : {}),
-        });
+        }, turnOptions);
         return;
       }
 
-      await sendMessage({ files });
+      await sendMessage({ files }, turnOptions);
     } catch (sendError) {
       setComposerError(
         sendError instanceof Error ? sendError.message : "Failed to send message",
@@ -360,7 +371,7 @@ export function ChatInterface({
   };
 
   const startEditing = (message: UIMessage) => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     setEditingMessageId(message.id);
     setInput(extractMessageText(message.parts));
     setAttachments(
@@ -372,7 +383,7 @@ export function ChatInterface({
 
   const retryLastUserMessage = async () => {
     const lastUserMessage = messages.findLast((message) => message.role === "user");
-    if (!lastUserMessage || submissionPending.current || isLoading) {
+    if (!lastUserMessage || submissionPending.current || !canSend) {
       return;
     }
 
@@ -384,20 +395,64 @@ export function ChatInterface({
     await sendMessage({
       parts: lastUserMessage.parts,
       messageId: lastUserMessage.id,
-    });
+    }, replacementOptions);
+  };
+
+  const refreshConversation = async (denyEarlier?: UIMessage) => {
+    if (submissionPending.current || isLoading) return;
+    submissionPending.current = true;
+    setPreparing(true);
+    setComposerError(null);
+    try {
+      if (denyEarlier) {
+        // The SDK can only answer the last message. Deny this entire saved batch in place.
+        const parts = denyEarlier.parts.map((part) =>
+          isToolUIPart(part) && part.state === "approval-requested"
+            ? { ...part, state: "approval-responded", approval: { id: part.approval.id, approved: false } }
+            : part,
+        );
+        const denied = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversationId,
+            expectedLastMessageId: lastTranscriptMessage?.id,
+            messageId: denyEarlier.id,
+            messages: [{ ...denyEarlier, parts }],
+          }),
+        });
+        if (!denied.ok) throw new Error(await readApiErrorMessage(denied, "Failed to deny earlier proposals"));
+      }
+      const response = await fetch(`/api/conversations/${conversationId}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, "Failed to refresh conversation"));
+      const saved = await response.json() as { messages: Message[] };
+      const latest = toUIMessages(saved.messages);
+      setMessages(latest);
+      if (editingMessageId && !latest.some((message) => message.id === editingMessageId)) {
+        setEditingMessageId(null);
+        setComposerError("The message you were editing is gone. You can send your draft as a new message.");
+      }
+      clearError();
+    } catch (error) {
+      setComposerError(error instanceof Error ? error.message : "Failed to refresh conversation");
+    } finally {
+      submissionPending.current = false;
+      setPreparing(false);
+    }
   };
 
   const regenerateMessage = async (messageId: string) => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     submittedDraftRef.current = {
       regenerating: true,
       messages, input, attachments, editingMessageId,
     };
-    await regenerate({ messageId });
+    await regenerate({ messageId, ...turnOptions });
   };
 
   const toggleAutoApproveWrites = async () => {
     if (submissionPending.current || isLoading) return;
+    submissionPending.current = true;
     const nextValue = !autoApproveWrites;
     setSavingAutoApproveWrites(true);
     setComposerError(null);
@@ -421,7 +476,7 @@ export function ChatInterface({
       const updated = await response.json() as {
         auto_approve_writes?: number | null;
       };
-      setAutoApproveWrites(Boolean(updated.auto_approve_writes));
+      setAutoApproveWrites(updated.auto_approve_writes === 1);
     } catch (toggleError) {
       setComposerError(
         toggleError instanceof Error
@@ -429,6 +484,7 @@ export function ChatInterface({
           : "Failed to update auto-approve setting",
       );
     } finally {
+      submissionPending.current = false;
       setSavingAutoApproveWrites(false);
     }
   };
@@ -444,9 +500,9 @@ export function ChatInterface({
   const handleToolApprovalResponse = useCallback(
     (approval: { approved: boolean; id: string; reason?: string }) => {
       if (submissionPending.current || isLoading) return;
-      void addToolApprovalResponse(approval);
+      void addToolApprovalResponse({ ...approval, options: turnOptions });
     },
-    [addToolApprovalResponse, isLoading],
+    [addToolApprovalResponse, isLoading, turnOptions],
   );
 
   const jumpToPendingApproval = useCallback((toolCallId: string) => {
@@ -525,7 +581,8 @@ export function ChatInterface({
               variant={autoApproveWrites ? "default" : "outline"}
               className={autoApproveWrites ? "" : "bg-card/80"}
               onClick={() => void toggleAutoApproveWrites()}
-              disabled={savingAutoApproveWrites || isBusy}
+              aria-pressed={autoApproveWrites}
+              disabled={isBusy}
             >
               {savingAutoApproveWrites ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -596,9 +653,9 @@ export function ChatInterface({
                 <MessageBubble
                   key={message.id}
                   message={message}
-                  allowEdit={!isBusy}
+                  allowEdit={canSend}
                   allowRegenerate={
-                    !isBusy &&
+                    canSend &&
                     message.role === "assistant" &&
                     lastTranscriptMessage?.id === message.id
                   }
@@ -610,7 +667,10 @@ export function ChatInterface({
                       ? () => regenerateMessage(message.id)
                       : undefined
                   }
-                  onToolApprovalResponse={isBusy ? undefined : handleToolApprovalResponse}
+                  onToolApprovalResponse={
+                    isBusy || earlierProposal || message.id !== lastTranscriptMessage?.id
+                      ? undefined : handleToolApprovalResponse
+                  }
                   pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   typo3BaseUrl={typo3BaseUrl}
                   uploadControls={uploadControls}
@@ -625,13 +685,24 @@ export function ChatInterface({
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="space-y-2">
                       <p>{getChatErrorDisplayMessage(error)}</p>
-                      {!isTurnConflict(error) ? (
+                      {isHistoryConflict(error) || approvalFailed ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void refreshConversation()}
+                          disabled={isBusy}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Refresh conversation
+                        </Button>
+                      ) : !shouldRestoreDraft(error) && error.message !== CONTEXT_WINDOW_EXCEEDED ? (
                         <Button
                           type="button"
                           variant="destructive"
                           size="sm"
                           onClick={() => void retryLastUserMessage()}
-                          disabled={isBusy}
+                          disabled={!canSend}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                           Retry
@@ -658,7 +729,9 @@ export function ChatInterface({
           {firstPendingApproval ? (
             <div className="mx-auto mb-3 flex max-w-3xl flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-950 shadow-sm dark:border-amber-500/70 dark:bg-amber-950/40 dark:text-amber-100 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
-                <div className="font-medium">Write approval pending</div>
+                <div className="font-medium">
+                  {earlierProposal ? "Earlier writes can only be denied. Request them again if needed." : "Write approval pending"}
+                </div>
                 <button
                   type="button"
                   className="mt-0.5 max-w-full truncate text-left text-xs underline decoration-amber-700/40 underline-offset-2 hover:decoration-current dark:decoration-amber-200/40"
@@ -670,36 +743,49 @@ export function ChatInterface({
                     : ""}
                 </button>
               </div>
-              <div className="flex shrink-0 gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() =>
-                    handleToolApprovalResponse({
-                      id: firstPendingApproval.id,
-                      approved: true,
-                    })
-                  }
-                >
-                  Approve
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="border-amber-700/30 bg-background/80 text-amber-950 hover:bg-background dark:text-amber-100"
-                  disabled={isBusy}
-                  onClick={() =>
-                    handleToolApprovalResponse({
-                      id: firstPendingApproval.id,
-                      approved: false,
-                    })
-                  }
-                >
-                  Deny
-                </Button>
-              </div>
+              {earlierProposal ? (
+                <div className="flex shrink-0 gap-2">
+                  {composerError ? (
+                    <Button type="button" size="sm" variant="outline" disabled={isBusy} onClick={() => void refreshConversation()}>
+                      Refresh conversation
+                    </Button>
+                  ) : null}
+                  <Button type="button" size="sm" disabled={isBusy} onClick={() => void refreshConversation(earlierProposal)}>
+                    Deny earlier proposals
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex shrink-0 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() =>
+                      handleToolApprovalResponse({
+                        id: firstPendingApproval.id,
+                        approved: true,
+                      })
+                    }
+                  >
+                    Approve
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="border-amber-700/30 bg-background/80 text-amber-950 hover:bg-background dark:text-amber-100"
+                    disabled={isBusy}
+                    onClick={() =>
+                      handleToolApprovalResponse({
+                        id: firstPendingApproval.id,
+                        approved: false,
+                      })
+                    }
+                  >
+                    Deny
+                  </Button>
+                </div>
+              )}
             </div>
           ) : null}
           <form onSubmit={handleSubmitEvent} className="mx-auto max-w-3xl">
@@ -830,7 +916,7 @@ export function ChatInterface({
                     <Button
                       type="submit"
                       size="icon"
-                      disabled={isBusy || (!input.trim() && attachments.length === 0)}
+                      disabled={!canSend || (!input.trim() && attachments.length === 0)}
                       title={
                         editingMessageId ? "Update message" : "Send message"
                       }
@@ -861,10 +947,20 @@ export function ChatInterface({
 }
 
 function getChatErrorDisplayMessage(error: Error): string {
+  if (error.message.includes('"approval_pending"')) {
+    return "Refresh to review pending writes before sending another message. Your draft will stay in the composer.";
+  }
+  if (error.message.includes('"context_window_exceeded"') || error.message === CONTEXT_WINDOW_EXCEEDED) {
+    return CONTEXT_WINDOW_EXCEEDED;
+  }
+  if (isHistoryConflict(error)) {
+    return "This conversation has changed. Refresh to review the latest messages. Your draft will stay in the composer.";
+  }
   const unknownStorageWrite = getUnknownWriteMessage("storage");
   if (error.message.includes(unknownStorageWrite)) return unknownStorageWrite;
   if (error.message.includes(UNKNOWN_WRITE_MESSAGE)) return UNKNOWN_WRITE_MESSAGE;
-  if (isTurnConflict(error)) {
+  if (error.message.includes('"missing_lm_studio_url"')) return MISSING_LM_STUDIO_URL;
+  if (shouldRestoreDraft(error)) {
     return error.message.includes('"completed_tool_results"')
       ? "Completed TYPO3 changes are saved. Continue with a new message."
       : "This conversation is generating a response. Your draft is retained; send it after generation finishes.";
@@ -876,7 +972,14 @@ function getChatErrorDisplayMessage(error: Error): string {
   return "Model provider error. Try again or test the provider connection in Settings.";
 }
 
-function isTurnConflict(error: Error): boolean {
-  return error.message.includes('"completed_tool_results"') ||
+function isHistoryConflict(error: Error): boolean {
+  return error.message.includes('"conversation_changed"') || error.message.includes('"approval_pending"');
+}
+
+function shouldRestoreDraft(error: Error): boolean {
+  return isHistoryConflict(error) ||
+    error.message.includes('"context_window_exceeded"') ||
+    error.message.includes('"missing_lm_studio_url"') ||
+    error.message.includes('"completed_tool_results"') ||
     error.message.includes('"conversation_busy"');
 }

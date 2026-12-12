@@ -9,7 +9,7 @@ export type Typo3Upload = {
   expiresAt: number;
 };
 
-type UploadReceipt = {
+export type UploadReceipt = {
   uid: number;
   fileName: string;
   publicUrl: string | null;
@@ -21,7 +21,6 @@ export type UploadStatus =
   | { kind: "complete"; receipt: UploadReceipt };
 
 export type Typo3UploadControls = {
-  conversationId: string;
   statuses: ReadonlyMap<string, UploadStatus>;
   onUpload: (upload: Typo3Upload, file: File) => void;
   onUseFile?: (uid: number) => void;
@@ -44,7 +43,7 @@ export function getTypo3Upload(output: unknown): Typo3Upload | null {
   return { id: upload.id, fileName: upload.fileName, targetFolder: upload.targetFolder, expiresAt };
 }
 
-function parseReceipt(value: unknown): UploadReceipt | null {
+export function parseReceipt(value: unknown): UploadReceipt | null {
   if (!value || typeof value !== "object" ||
       !("uid" in value) || typeof value.uid !== "number" || !Number.isSafeInteger(value.uid) || value.uid < 1 ||
       !("fileName" in value) || typeof value.fileName !== "string" || !value.fileName) {
@@ -93,33 +92,4 @@ export async function putTypo3File({
     // The file may have been stored before the response was lost.
   }
   return { kind: "unavailable", message: failedMessage };
-}
-
-function receiptKey(conversationId: string, uploadId: string): string {
-  return `text-to-typo3:file:${conversationId}:${uploadId}`;
-}
-
-export function saveTypo3UploadReceipt(conversationId: string, uploadId: string, receipt: UploadReceipt) {
-  try {
-    sessionStorage.setItem(receiptKey(conversationId, uploadId), JSON.stringify(receipt));
-  } catch {
-    // Browser storage may be disabled. The current chat can still show the receipt.
-  }
-}
-
-export function getStoredTypo3UploadReceipt(conversationId: string, uploadId: string): string | null {
-  try {
-    return sessionStorage.getItem(receiptKey(conversationId, uploadId));
-  } catch {
-    return null;
-  }
-}
-
-export function parseStoredTypo3UploadReceipt(value: string | null): UploadReceipt | null {
-  if (!value) return null;
-  try {
-    return parseReceipt(JSON.parse(value));
-  } catch {
-    return null;
-  }
 }

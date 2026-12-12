@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { sessions, users, type User } from "@/lib/db/schema";
 import { encrypt, decrypt } from "@/lib/crypto";
-import { getEnv } from "@/lib/env";
+import { getEnv, isTokenAuthMode } from "@/lib/env";
 import { getSession, type SessionData } from "@/lib/session";
 import type { IronSession } from "iron-session";
 import { oauthRequest, requestOAuthTokens } from "@/lib/oauth";
@@ -11,14 +11,6 @@ const LOCAL_TOKEN_USER_ID = "local-token-user";
 // shortcut: refresh coordination is process-local; use shared locking before running multiple app processes.
 const pendingAccessTokens = new Map<string, Promise<string | null>>();
 const pendingLogouts = new Map<string, Promise<void>>();
-
-function isTokenAuthMode() {
-  const env = getEnv();
-  return Boolean(
-    env.TYPO3_MCP_ACCESS_TOKEN ||
-      (env.TYPO3_MCP_URL && env.TYPO3_MCP_URL.includes("token=")),
-  );
-}
 
 async function ensureLocalTokenUser(): Promise<User> {
   const env = getEnv();

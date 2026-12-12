@@ -4,6 +4,7 @@ import { isToolUIPart, type UIMessage } from "ai";
 import { db } from "@/lib/db";
 import { getChangeTarget, getUnknownWriteMessage, hasUnknownWriteOutcome } from "@/lib/mcp-outcome";
 import { listMcpToolNamesByOperation } from "@/lib/mcp";
+import { derivePendingApprovals } from "@/lib/pending-approvals";
 import { conversations, messages, type Conversation } from "@/lib/db/schema";
 import {
   deserializeMessageParts,
@@ -19,6 +20,7 @@ export class ChatTurnResolutionError extends Error {
   constructor(
     message: string,
     public readonly status: 400 | 404 | 409,
+    public readonly code?: string,
   ) {
     super(message);
     this.name = "ChatTurnResolutionError";
@@ -26,7 +28,9 @@ export class ChatTurnResolutionError extends Error {
 }
 
 export interface ChatTurnResolution {
-  continuationAssistantMessageId: string | null;
+  retireEarlierApproval?: boolean;
+  newSubmission?: { message: UIMessage; save: () => void };
+  continuation: UIMessage | null;
   nativeApprovalNames: string[];
   claimApproval: ((retirementReason?: string) => string[]) | null;
   conversation: Conversation;
@@ -48,6 +52,7 @@ function hasApprovalResponseParts(message: UIMessage): boolean {
 
 export async function resolveChatTurn({
   conversationId,
+  expectedLastMessageId,
   messageId,
   trigger,
   uiMessages,
@@ -55,6 +60,7 @@ export async function resolveChatTurn({
   accessToken,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   messageId?: string;
   trigger: ChatTurnTrigger;
   uiMessages: UIMessage[];
@@ -73,6 +79,22 @@ export async function resolveChatTurn({
   }
 
   const lastMessage = uiMessages.at(-1);
+  const approvalResponse = trigger === "submit-message" && lastMessage && hasApprovalResponseParts(lastMessage);
+  if (!approvalResponse) {
+    const assistants = await db.select({ id: messages.id, parts: messages.tool_calls })
+      .from(messages)
+      .where(and(eq(messages.conversation_id, conversationId), eq(messages.role, "assistant")));
+    const pending = derivePendingApprovals(assistants.map(({ id, parts }) => ({
+      id, role: "assistant", parts: deserializeMessageParts(parts) ?? [],
+    })));
+    if (pending.length) {
+      throw new ChatTurnResolutionError(
+        "Resolve the pending write decisions before sending another message.",
+        409,
+        "approval_pending",
+      );
+    }
+  }
 
   if (trigger === "regenerate-message") {
     const resolved = await resolveRegenerationTurn({
@@ -82,7 +104,7 @@ export async function resolveChatTurn({
     });
 
     return {
-      continuationAssistantMessageId: null,
+      continuation: null,
       nativeApprovalNames: [],
       claimApproval: null,
       conversation,
@@ -90,38 +112,46 @@ export async function resolveChatTurn({
     };
   }
 
-  if (lastMessage && hasApprovalResponseParts(lastMessage)) {
-    const { continuationAssistantMessageId, nativeApprovalNames, claimApproval, userText } =
-      await resolveApprovalContinuationTurn({
-        conversationId,
-        lastMessage,
-        messageId,
-      });
+  if (approvalResponse) {
+    const resolved = await resolveApprovalContinuationTurn({
+      conversationId,
+      expectedLastMessageId,
+      lastMessage,
+      messageId,
+    });
 
     return {
-      continuationAssistantMessageId,
-      nativeApprovalNames,
-      claimApproval,
+      ...resolved,
       conversation,
-      userText,
       historyChange: null,
     };
   }
 
   const resolved = await resolveSubmitTurn({
     conversationId,
+    expectedLastMessageId,
     lastMessage,
     messageId,
     accessToken,
   });
 
   return {
-    continuationAssistantMessageId: null,
+    continuation: null,
     nativeApprovalNames: [],
     claimApproval: null,
     conversation,
     ...resolved,
   };
+}
+
+function assertCurrentHistory(latestId: string | undefined, expectedId: string | undefined) {
+  if (latestId !== expectedId) {
+    throw new ChatTurnResolutionError(
+      "This conversation has changed. Refresh and review the latest messages before replacing history.",
+      409,
+      "conversation_changed",
+    );
+  }
 }
 
 async function resolveRegenerationTurn({
@@ -134,33 +164,18 @@ async function resolveRegenerationTurn({
   accessToken?: string;
 }): Promise<Pick<ChatTurnResolution, "userText" | "historyChange">> {
   const existingMessages = await orderedConversationMessages(conversationId);
-  const latestAssistantIndex = existingMessages.findLastIndex(
-    (message) => message.role === "assistant",
-  );
-  const targetAssistantIndex = messageId
-    ? existingMessages.findIndex((message) => message.id === messageId)
-    : latestAssistantIndex;
-
-  if (
-    targetAssistantIndex === -1 ||
-    targetAssistantIndex !== latestAssistantIndex ||
-    targetAssistantIndex !== existingMessages.length - 1 ||
-    existingMessages[targetAssistantIndex]?.role !== "assistant"
-  ) {
+  const target = existingMessages.at(-1);
+  assertCurrentHistory(target?.id, messageId);
+  if (target?.role !== "assistant") {
     throw new ChatTurnResolutionError(
       "Only the latest assistant message can be regenerated",
       400,
     );
   }
 
-  await assertReplaceableHistory(
-    existingMessages.slice(targetAssistantIndex),
-    accessToken,
-  );
+  await assertReplaceableHistory([target], accessToken);
 
-  const precedingUserMessage = existingMessages
-    .slice(0, targetAssistantIndex)
-    .findLast((message) => message.role === "user");
+  const precedingUserMessage = existingMessages.findLast((message) => message.role === "user");
 
   if (!precedingUserMessage) {
     throw new ChatTurnResolutionError(
@@ -172,7 +187,7 @@ async function resolveRegenerationTurn({
   return {
     userText: precedingUserMessage.content,
     historyChange: {
-      removeMessageIds: [existingMessages[targetAssistantIndex].id],
+      removeMessageIds: [target.id],
       userMessage: null,
     },
   };
@@ -180,14 +195,17 @@ async function resolveRegenerationTurn({
 
 async function resolveApprovalContinuationTurn({
   conversationId,
+  expectedLastMessageId,
   lastMessage,
   messageId,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   lastMessage: UIMessage;
   messageId?: string;
 }): Promise<{
-  continuationAssistantMessageId: string;
+  retireEarlierApproval: boolean;
+  continuation: UIMessage;
   nativeApprovalNames: string[];
   claimApproval: (retirementReason?: string) => string[];
   userText: string;
@@ -202,10 +220,12 @@ async function resolveApprovalContinuationTurn({
     throw new ChatTurnResolutionError("Message not found", 404);
   }
 
-  if (
-    currentMessageIndex !== existingMessages.length - 1 ||
-    existingMessages[currentMessageIndex]?.role !== "assistant"
-  ) {
+  const retireEarlierApproval = currentMessageIndex !== existingMessages.length - 1;
+  if (expectedLastMessageId !== undefined) {
+    assertCurrentHistory(existingMessages.at(-1)?.id, expectedLastMessageId);
+  }
+  if (existingMessages[currentMessageIndex]?.role !== "assistant" ||
+    (retireEarlierApproval && !expectedLastMessageId)) {
     throw new ChatTurnResolutionError(
       "Only the latest assistant approval can be continued",
       400,
@@ -243,6 +263,7 @@ async function resolveApprovalContinuationTurn({
     if (
       decision.approval?.id !== part.approval.id ||
       typeof decision.approval.approved !== "boolean" ||
+      (retireEarlierApproval && decision.approval.approved) ||
       (decision.approval.reason !== undefined &&
         typeof decision.approval.reason !== "string")
     ) {
@@ -280,7 +301,8 @@ async function resolveApprovalContinuationTurn({
   }
 
   return {
-    continuationAssistantMessageId: targetMessageId,
+    retireEarlierApproval,
+    continuation: { id: targetMessageId, role: "assistant", parts: approvedParts },
     nativeApprovalNames: storedParts.flatMap((part) =>
       part.type === "dynamic-tool" && part.state === "approval-requested" && part.toolName.startsWith("mcp.")
         ? [part.toolName.slice(4)] : [],
@@ -293,7 +315,7 @@ async function resolveApprovalContinuationTurn({
         return {
           ...part,
           state: "output-denied" as const,
-          approval: { id: part.approval.id, approved: false as const, reason: retirementReason },
+          approval: { id: part.approval.id, approved: false as const, reason: part.approval.reason ?? retirementReason },
         };
       }).concat({ type: "text", text: retirementReason }) : approvedParts;
       const claimed = db
@@ -321,15 +343,17 @@ async function resolveApprovalContinuationTurn({
 
 async function resolveSubmitTurn({
   conversationId,
+  expectedLastMessageId,
   lastMessage,
   messageId,
   accessToken,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   lastMessage: UIMessage | undefined;
   messageId?: string;
   accessToken?: string;
-}): Promise<Pick<ChatTurnResolution, "userText" | "historyChange">> {
+}): Promise<Pick<ChatTurnResolution, "userText" | "historyChange" | "newSubmission">> {
   const userText = lastMessage ? extractMessageText(lastMessage.parts) : "";
 
   if (
@@ -343,10 +367,9 @@ async function resolveSubmitTurn({
     );
   }
 
-  const persistedParts = serializeMessageParts(lastMessage.parts);
-
   if (messageId) {
     const existingMessages = await orderedConversationMessages(conversationId);
+    assertCurrentHistory(existingMessages.at(-1)?.id, expectedLastMessageId);
     const currentMessageIndex = existingMessages.findIndex(
       (message) => message.id === messageId,
     );
@@ -380,22 +403,30 @@ async function resolveSubmitTurn({
   if (!lastMessage.id || typeof lastMessage.id !== "string") {
     throw new ChatTurnResolutionError("Message ID is required", 400);
   }
-  const inserted = await db
-    .insert(messages)
-    .values({
-      id: lastMessage.id,
-      conversation_id: conversationId,
-      role: "user",
-      content: userText,
-      tool_calls: persistedParts,
-    })
-    .onConflictDoNothing()
-    .returning({ id: messages.id });
-  if (inserted.length !== 1) {
-    throw new ChatTurnResolutionError("Message ID already exists", 400);
-  }
-
-  return { userText, historyChange: null };
+  const message: UIMessage = {
+    id: lastMessage.id,
+    role: "user",
+    parts: sanitizeMessageParts(lastMessage.parts),
+  };
+  return {
+    userText,
+    historyChange: null,
+    newSubmission: {
+      message,
+      save: () => {
+        const inserted = db.insert(messages).values({
+          id: message.id,
+          conversation_id: conversationId,
+          role: "user",
+          content: userText,
+          tool_calls: serializeMessageParts(message.parts),
+        }).onConflictDoNothing().run();
+        if (inserted.changes !== 1) {
+          throw new ChatTurnResolutionError("Message ID already exists", 400);
+        }
+      },
+    },
+  };
 }
 
 function orderedConversationMessages(conversationId: string) {

@@ -13,6 +13,7 @@ type FakeUsage = {
 
 type FakeChatResponse = {
   chunks: unknown[];
+  stall?: "before-headers" | "after-chunks";
 };
 
 export type FakeOpenAICompatibleServer = {
@@ -107,6 +108,7 @@ export async function startFakeOpenAICompatibleServer({
   modelsStatus = 200,
   modelsDelayMs = 0,
   modelsHang = false,
+  onRequest,
 }: {
   chatResponses: FakeChatResponse[];
   chatStatus?: number;
@@ -114,12 +116,14 @@ export async function startFakeOpenAICompatibleServer({
   modelsStatus?: number;
   modelsDelayMs?: number;
   modelsHang?: boolean;
+  onRequest?: (request: http.IncomingMessage) => void;
 }): Promise<FakeOpenAICompatibleServer> {
   const chatRequests: unknown[] = [];
   const modelsRequests: unknown[] = [];
   let chatResponseIndex = 0;
 
   const server = http.createServer(async (request, response) => {
+    onRequest?.(request);
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
 
     if (request.method === "GET" && url.pathname === "/models") {
@@ -160,6 +164,7 @@ export async function startFakeOpenAICompatibleServer({
         return;
       }
 
+      if (scriptedResponse.stall === "before-headers") return;
       if (chatRequest.stream !== true) {
         response.writeHead(200, { "Content-Type": "application/json" });
         response.end(JSON.stringify(toChatCompletion(scriptedResponse)));
@@ -174,6 +179,7 @@ export async function startFakeOpenAICompatibleServer({
       for (const chunk of scriptedResponse.chunks) {
         response.write(`data: ${JSON.stringify(chunk)}\n\n`);
       }
+      if (scriptedResponse.stall === "after-chunks") return;
       response.write("data: [DONE]\n\n");
       response.end();
       return;
