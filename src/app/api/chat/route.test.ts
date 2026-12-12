@@ -1721,7 +1721,9 @@ describe("chat route integration", () => {
     expect(assistantRows[0]?.tool_calls).not.toContain("approval-responded");
   });
 
-  it("rejects write tools without calling MCP and forwards the rejection reason", async () => {
+  it("rejects writes without calling MCP and redacts private links in feedback for the model and export", async () => {
+    const preview = "https://site.test/draft?ADMCMD_prev=private-feedback-token";
+    const publicLink = "https://site.test/style-guide";
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({
       chatResponses: [
@@ -1734,14 +1736,16 @@ describe("chat route integration", () => {
           }),
         }),
         createTextResponse({ text: "I will adjust the write." }),
+        createTextResponse({ text: "Here is the revised proposal." }),
       ],
-      models: [{ id: "fake-typo3-model", context_length: 4096 }],
+      models: [{ id: "fake-typo3-model", context_length: 8192 }],
     });
     await seedTokenModeConversation({
       conversationId: "conversation-write-reject",
       fakeMcpUrl: fakeMcp.url,
       fakeModelUrl: fakeModel.url,
       title: "Rejection work",
+      modelContextWindow: 8192,
     });
 
     const firstResponse = await postChat({
@@ -1781,7 +1785,7 @@ describe("chat route integration", () => {
           approval: {
             id: part.approval.id,
             approved: false,
-            reason: "Use the draft workspace first",
+            reason: `Use the draft workspace first. Compare ${preview} with ${publicLink}`,
           },
         } as UIMessage["parts"][number];
       },
@@ -1796,12 +1800,29 @@ describe("chat route integration", () => {
     await rejectionResponse.text();
 
     expect(fakeMcp.toolCalls).toEqual([]);
-    expect(JSON.stringify(fakeModel.chatRequests[1])).toContain(
-      "Use the draft workspace first",
-    );
     expect(
       (await latestAssistantMessage("conversation-write-reject"))?.content,
     ).toBe("I will adjust the write.");
+
+    const replay = await postChat({
+      conversationId: "conversation-write-reject",
+      text: "What do you suggest instead?",
+    });
+    expect(await replay.text()).toContain("Here is the revised proposal.");
+    const exported = await exportConversation(
+      new NextRequest("http://localhost/api/conversations/conversation-write-reject/export"),
+      { params: Promise.resolve({ id: "conversation-write-reject" }) },
+    );
+    for (const disclosure of [
+      JSON.stringify(fakeModel.chatRequests[1]),
+      JSON.stringify(fakeModel.chatRequests[2]),
+      await exported.text(),
+    ]) {
+      expect(disclosure).toContain("Use the draft workspace first. Compare");
+      expect(disclosure).toContain(`with ${publicLink}`);
+      expect(disclosure).not.toContain("https://site.test/draft");
+      expect(disclosure).not.toContain("private-feedback-token");
+    }
   });
 
   it.each([
