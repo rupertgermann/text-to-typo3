@@ -4,6 +4,7 @@ import { isToolUIPart, type UIMessage } from "ai";
 import { db } from "@/lib/db";
 import { getChangeTarget, getUnknownWriteMessage, hasUnknownWriteOutcome } from "@/lib/mcp-outcome";
 import { listMcpToolNamesByOperation } from "@/lib/mcp";
+import { derivePendingApprovals } from "@/lib/pending-approvals";
 import { conversations, messages, type Conversation } from "@/lib/db/schema";
 import {
   deserializeMessageParts,
@@ -27,6 +28,7 @@ export class ChatTurnResolutionError extends Error {
 }
 
 export interface ChatTurnResolution {
+  retireEarlierApproval?: boolean;
   newSubmission?: { message: UIMessage; save: () => void };
   continuation: UIMessage | null;
   nativeApprovalNames: string[];
@@ -77,6 +79,22 @@ export async function resolveChatTurn({
   }
 
   const lastMessage = uiMessages.at(-1);
+  const approvalResponse = trigger === "submit-message" && lastMessage && hasApprovalResponseParts(lastMessage);
+  if (!approvalResponse) {
+    const assistants = await db.select({ id: messages.id, parts: messages.tool_calls })
+      .from(messages)
+      .where(and(eq(messages.conversation_id, conversationId), eq(messages.role, "assistant")));
+    const pending = derivePendingApprovals(assistants.map(({ id, parts }) => ({
+      id, role: "assistant", parts: deserializeMessageParts(parts) ?? [],
+    })));
+    if (pending.length) {
+      throw new ChatTurnResolutionError(
+        "Resolve the pending write decisions before sending another message.",
+        409,
+        "approval_pending",
+      );
+    }
+  }
 
   if (trigger === "regenerate-message") {
     const resolved = await resolveRegenerationTurn({
@@ -94,20 +112,17 @@ export async function resolveChatTurn({
     };
   }
 
-  if (lastMessage && hasApprovalResponseParts(lastMessage)) {
-    const { continuation, nativeApprovalNames, claimApproval, userText } =
-      await resolveApprovalContinuationTurn({
-        conversationId,
-        lastMessage,
-        messageId,
-      });
+  if (approvalResponse) {
+    const resolved = await resolveApprovalContinuationTurn({
+      conversationId,
+      expectedLastMessageId,
+      lastMessage,
+      messageId,
+    });
 
     return {
-      continuation,
-      nativeApprovalNames,
-      claimApproval,
+      ...resolved,
       conversation,
-      userText,
       historyChange: null,
     };
   }
@@ -180,13 +195,16 @@ async function resolveRegenerationTurn({
 
 async function resolveApprovalContinuationTurn({
   conversationId,
+  expectedLastMessageId,
   lastMessage,
   messageId,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   lastMessage: UIMessage;
   messageId?: string;
 }): Promise<{
+  retireEarlierApproval: boolean;
   continuation: UIMessage;
   nativeApprovalNames: string[];
   claimApproval: (retirementReason?: string) => string[];
@@ -202,10 +220,12 @@ async function resolveApprovalContinuationTurn({
     throw new ChatTurnResolutionError("Message not found", 404);
   }
 
-  if (
-    currentMessageIndex !== existingMessages.length - 1 ||
-    existingMessages[currentMessageIndex]?.role !== "assistant"
-  ) {
+  const retireEarlierApproval = currentMessageIndex !== existingMessages.length - 1;
+  if (expectedLastMessageId !== undefined) {
+    assertCurrentHistory(existingMessages.at(-1)?.id, expectedLastMessageId);
+  }
+  if (existingMessages[currentMessageIndex]?.role !== "assistant" ||
+    (retireEarlierApproval && !expectedLastMessageId)) {
     throw new ChatTurnResolutionError(
       "Only the latest assistant approval can be continued",
       400,
@@ -243,6 +263,7 @@ async function resolveApprovalContinuationTurn({
     if (
       decision.approval?.id !== part.approval.id ||
       typeof decision.approval.approved !== "boolean" ||
+      (retireEarlierApproval && decision.approval.approved) ||
       (decision.approval.reason !== undefined &&
         typeof decision.approval.reason !== "string")
     ) {
@@ -280,6 +301,7 @@ async function resolveApprovalContinuationTurn({
   }
 
   return {
+    retireEarlierApproval,
     continuation: { id: targetMessageId, role: "assistant", parts: approvedParts },
     nativeApprovalNames: storedParts.flatMap((part) =>
       part.type === "dynamic-tool" && part.state === "approval-requested" && part.toolName.startsWith("mcp.")

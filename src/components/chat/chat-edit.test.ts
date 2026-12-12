@@ -177,6 +177,87 @@ it("displays storage recovery guidance from a structured chat error", () => {
   expect(draw().some((node) => node.type === "p" && node.props.children === guidance)).toBe(true);
 });
 
+it("keeps a stale tab's draft through refresh and blocks Send and Enter until the entire batch is decided", async () => {
+  const pending = ["one", "two"].map((id) => ({
+    type: "tool-WriteTable", toolCallId: id, state: "approval-requested", input: {}, approval: { id },
+  }));
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations/edit") return Response.json({ messages: [
+      { id: "question", role: "user", content: "Create pages" },
+      { id: "answer", role: "assistant", tool_calls: JSON.stringify(pending) },
+    ] });
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({ error: { code: "approval_pending" } }, { status: 409 });
+  });
+  hooks.chat = null;
+  draw().find((node) => node.type === "textarea")!.props.onChange!({ target: { value: "What next?" } });
+  const submit = () => draw().find((node) => node.type === "form")!.props.onSubmit!({ preventDefault() {} });
+  await submit();
+  const refresh = draw().find((node) => Array.isArray(node.props.children) && node.props.children.includes("Refresh conversation"));
+  expect(refresh).toBeDefined();
+  refresh!.props.onClick!();
+  await vi.waitFor(() => expect(hooks.chat?.lastMessage?.id).toBe("answer"));
+  draw().find((node) => node.props.children === "Deny")!.props.onClick!();
+  await vi.waitFor(() => expect(hooks.chat?.lastMessage?.parts[0]).toMatchObject({ state: "approval-responded" }));
+  const tree = draw();
+  expect(tree.find((node) => node.props.title === "Send message")!.props.disabled).toBe(true);
+  tree.find((node) => node.type === "textarea")!.props.onKeyDown!({ key: "Enter", shiftKey: false, preventDefault() {} });
+  await submit();
+  expect(requests).toHaveLength(1);
+  expect(draw().find((node) => node.type === "textarea")!.props.value).toBe("What next?");
+});
+
+it("offers only denial for an earlier batch, keeps the later messages and restores Send", async () => {
+  const proposal: UIMessage = { id: "proposal", role: "assistant", parts: ["one", "two"].map((id) => ({
+    type: "tool-WriteTable", toolCallId: id, state: "approval-requested", input: {}, approval: { id },
+  })) };
+  const later: UIMessage = { id: "later", role: "user", parts: [{ type: "text", text: "What next?" }] };
+  hooks.chat = new Chat<UIMessage>({ messages: [proposal, later] });
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations/edit") return Response.json({ messages: [
+      { id: "proposal", role: "assistant", content: "Denied." },
+      { id: "later", role: "user", content: "What next?" },
+    ] });
+    requests.push(JSON.parse(String(init?.body)));
+    return new Response(null, { status: 204 });
+  });
+  draw().find((node) => node.type === "textarea")!.props.onChange!({ target: { value: "Keep me" } });
+  const tree = draw();
+  expect(tree.some((node) => node.props.children === "Approve")).toBe(false);
+  tree.find((node) => node.props.children === "Deny earlier proposals")!.props.onClick!();
+  await vi.waitFor(() => expect(draw().find((node) => node.props.title === "Send message")!.props.disabled).toBe(false));
+  expect(requests).toMatchObject([{
+    messageId: "proposal", expectedLastMessageId: "later",
+    messages: [{ id: "proposal", parts: [
+      { state: "approval-responded", approval: { id: "one", approved: false } },
+      { state: "approval-responded", approval: { id: "two", approved: false } },
+    ] }],
+  }]);
+  expect(hooks.chat.lastMessage?.id).toBe("later");
+  expect(draw().find((node) => node.type === "textarea")!.props.value).toBe("Keep me");
+});
+
+it("offers refresh instead of retrying a write after its approval request fails", async () => {
+  const proposal: UIMessage = { id: "proposal", role: "assistant", parts: [{
+    type: "tool-WriteTable", toolCallId: "call", state: "approval-requested", input: {}, approval: { id: "approval" },
+  }] };
+  hooks.chat = new Chat<UIMessage>({
+    messages: [proposal],
+    sendAutomaticallyWhen: (options) => hooks.sendAutomaticallyWhen?.(options) ?? false,
+  });
+  vi.stubGlobal("fetch", async (url: string) => url === "/api/conversations/edit"
+    ? Response.json({ messages: [{ ...proposal, tool_calls: JSON.stringify(proposal.parts) }] })
+    : Response.json({ error: { code: "context_window_exceeded" } }, { status: 400 }));
+  draw().find((node) => node.props.children === "Approve")!.props.onClick!();
+  await vi.waitFor(() => expect(hooks.chat?.status).toBe("error"));
+  const refresh = draw().find((node) => Array.isArray(node.props.children) && node.props.children.includes("Refresh conversation"));
+  expect(refresh).toBeDefined();
+  refresh!.props.onClick!();
+  await vi.waitFor(() => expect(draw().some((node) => node.props.children === "Deny")).toBe(true));
+});
+
 it.each(["app", "native", "mixed"])("resumes %s tool approvals once all decisions are ready", async (kind) => {
   const appTool: UIMessage["parts"][number] = {
     type: "tool-WriteTable", toolCallId: "app-call", state: "approval-requested", input: {}, approval: { id: "app-approval" },
