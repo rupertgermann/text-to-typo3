@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import nextEnv from "@next/env";
 
 const DEFAULT_INSTANCE_DIR = "typo3-instance";
 const DEFAULT_TEST_EDITOR_USERNAME = "editor";
@@ -157,6 +158,41 @@ async function writeFileIfChanged(filePath, content) {
   return true;
 }
 
+function readDevelopmentEnv(repoRoot) {
+  // Next loads files into process.env. Keep app secrets and hooks out of child commands.
+  const shell = process.env;
+  try {
+    process.env = { ...shell, NODE_ENV: "development" };
+    for (const key of ["TYPO3_BASE_URL", "TYPO3_MCP_URL", "TYPO3_MCP_ACCESS_TOKEN", "TYPO3_OAUTH_MODE"]) {
+      delete process.env[key];
+    }
+    return nextEnv.loadEnvConfig(repoRoot, true, {
+      error() { throw new Error("Cannot read the app's development env files. Check them before scaffolding."); },
+    }, true).parsedEnv ?? {};
+  } finally {
+    process.env = shell;
+  }
+}
+
+function checkScaffoldConnection(repoRoot, siteUrl) {
+  const conflicts = new Set();
+  for (const env of [readDevelopmentEnv(repoRoot), process.env]) {
+    if (env.TYPO3_BASE_URL && env.TYPO3_BASE_URL.replace(/\/+$/, "") !== siteUrl) {
+      conflicts.add("TYPO3_BASE_URL");
+    }
+    if (env.TYPO3_MCP_URL && env.TYPO3_MCP_URL !== `${siteUrl}/mcp`) {
+      conflicts.add("TYPO3_MCP_URL");
+    }
+    if (env.TYPO3_MCP_ACCESS_TOKEN) conflicts.add("TYPO3_MCP_ACCESS_TOKEN");
+    if (env.TYPO3_OAUTH_MODE === "mcp") conflicts.add("TYPO3_OAUTH_MODE");
+  }
+  if (conflicts.size) {
+    throw new Error(
+      `Scaffold requires legacy OAuth for ${siteUrl}. Back up your settings and clear ${humanList([...conflicts])} in .env.local, other development env files and your shell before retrying.`,
+    );
+  }
+}
+
 async function writeScaffoldEnvFile(filePath, content) {
   let merged = (await fileExists(filePath)) ? await readFile(filePath, "utf8") : "";
   for (const assignment of content.split("\n")) {
@@ -250,7 +286,7 @@ function buildScaffoldSummary({
 }
 
 function buildPlan(config) {
-  const siteUrl = `https://${config.projectName}.ddev.site`;
+  const siteUrl = config.siteUrl;
   const backendUrl = `${siteUrl}/typo3/`;
   const credentials = {
     adminUsername: process.env.TYPO3_SETUP_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME,
@@ -405,7 +441,7 @@ function buildPlan(config) {
           TYPO3_SETUP_ADMIN_USERNAME: credentials.adminUsername,
           TYPO3_SETUP_ADMIN_PASSWORD: credentials.adminPassword,
           TYPO3_SETUP_ADMIN_EMAIL: credentials.adminEmail,
-          TYPO3_SETUP_CREATE_SITE: `https://${config.projectName}.ddev.site/`,
+          TYPO3_SETUP_CREATE_SITE: `${siteUrl}/`,
           TYPO3_PROJECT_NAME: config.projectName,
           TYPO3_SERVER_TYPE: "other",
         },
@@ -508,6 +544,7 @@ async function main() {
   const instanceDir = path.resolve(repoRoot, config.instanceDir);
   config.instanceDir = instanceDir;
   config.projectName = resolveProjectName(instanceDir, config.projectName);
+  config.siteUrl = `https://${config.projectName}.ddev.site`;
 
   const statePath = path.join(instanceDir, ".codex-scaffold", "state.json");
   const envPath = path.join(repoRoot, ".env.local");
@@ -515,6 +552,7 @@ async function main() {
 
   if (!config.dryRun && (await fileExists(statePath)) && !config.force) {
     const existing = JSON.parse(await readFile(statePath, "utf8"));
+    checkScaffoldConnection(repoRoot, existing.siteUrl);
     console.log(`Scaffold already set up for ${existing.projectName}.`);
     console.log(`TYPO3 backend URL: ${existing.backendUrl}`);
     console.log(`Chat app start command: pnpm dev`);
@@ -533,6 +571,7 @@ async function main() {
     return;
   }
 
+  checkScaffoldConnection(repoRoot, config.siteUrl);
   const missingPrereqs = [];
   if (!config.dryRun) {
     for (const command of ["ddev", "composer", "php"]) {
