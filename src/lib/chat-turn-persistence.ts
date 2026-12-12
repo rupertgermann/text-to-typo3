@@ -1,5 +1,5 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
-import type { LanguageModel, UIMessage } from "ai";
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import type { LanguageModel, ToolUIPart, UIMessage } from "ai";
 import { generateText, isToolUIPart } from "ai";
 import { db } from "@/lib/db";
 import { conversations, messages, type Conversation } from "@/lib/db/schema";
@@ -56,6 +56,50 @@ export function createModelTitleGenerator(model: LanguageModel): TitleGenerator 
   };
 }
 
+type WriteReceipt = Extract<ToolUIPart, { state: "output-available" }>;
+
+// Keep the receipts in the assistant message that will eventually hold the full reply.
+export function createWriteCheckpoint(conversationId: string, continuation?: UIMessage) {
+  const id = continuation?.id ?? crypto.randomUUID();
+  let savedId = continuation?.id ?? null;
+  let writes = new Map<string, WriteReceipt>();
+
+  function merge(parts: UIMessage["parts"], receipts = writes) {
+    const merged = [...parts];
+    for (const receipt of receipts.values()) {
+      const index = merged.findIndex((part) => isToolUIPart(part) && part.toolCallId === receipt.toolCallId);
+      if (index === -1) {
+        merged.push(receipt);
+        continue;
+      }
+      const part = merged[index];
+      if (!isToolUIPart(part) || part.state === "output-available") continue;
+      merged[index] = {
+        ...receipt,
+        ...(part.approval?.approved && { approval: { ...part.approval, approved: true } }),
+      };
+    }
+    return merged;
+  }
+
+  function record(receipt: WriteReceipt) {
+    const next = new Map(writes).set(receipt.toolCallId, receipt);
+    const tool_calls = serializeMessageParts(merge(continuation?.parts ?? [], next));
+    if (savedId) {
+      const updated = db.update(messages).set({ tool_calls })
+        .where(and(eq(messages.id, id), eq(messages.conversation_id, conversationId)))
+        .run();
+      if (updated.changes !== 1) throw new Error("Cannot save the TYPO3 write result.");
+    } else {
+      db.insert(messages).values({ id, conversation_id: conversationId, role: "assistant", content: "", tool_calls }).run();
+      savedId = id;
+    }
+    writes = next;
+  }
+
+  return { id, record, merge, get savedId() { return savedId; } };
+}
+
 export async function persistChatTurn({
   assistantMessageId,
   assistantText,
@@ -93,7 +137,7 @@ export async function persistChatTurn({
         const latestMessage = tx
           .select({ id: messages.id })
           .from(messages)
-          .where(eq(messages.conversation_id, conversation.id))
+          .where(and(eq(messages.conversation_id, conversation.id), ne(messages.id, assistantMessageId)))
           .orderBy(asc(messages.created_at))
           .all()
           .at(-1);
