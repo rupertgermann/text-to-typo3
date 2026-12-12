@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { ReadableStream } from "node:stream/web";
+import { tryAcquireConversation } from "@/lib/conversation-admission";
 import { saveUploadOutcome } from "@/lib/typo3-upload-history";
 import { getEnv } from "@/lib/env";
 
@@ -215,6 +216,8 @@ export async function forwardTypo3Upload({
   }
 
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(UPLOAD_DEADLINE_MS)]);
+  const release = tryAcquireConversation(userId, conversationId, "upload");
+  if (!release) return { kind: "failed", code: "upload_unavailable" };
   grant.inProgress = true;
   let directory: string | undefined;
   let dispatched = false;
@@ -260,6 +263,7 @@ export async function forwardTypo3Upload({
     return { kind: "failed", code };
   } finally {
     grant.inProgress = false;
+    release();
     if (directory) {
       await rm(directory, { recursive: true, force: true }).catch(() => {
         console.error("Could not remove temporary TYPO3 upload");

@@ -6,7 +6,8 @@ import { deriveQueuedWorkspaceChanges } from "@/components/chat/tool-rendering";
 import { deserializeMessageParts, prepareMessagesForModelInput } from "@/lib/chat-message-parts";
 import { persistResponseMessage } from "@/lib/chat-turn-persistence";
 import { localUploadResult } from "@/lib/mcp-result-content";
-import { GET as reopen } from "../../route";
+import { DELETE, GET as reopen } from "../../route";
+import { deferred } from "@/test/deferred";
 import { GET as exportMarkdown } from "../../export/route";
 import { conversations, messages, users } from "@/lib/db/schema";
 import { registerTypo3Upload } from "@/lib/typo3-upload";
@@ -178,6 +179,30 @@ describe("TYPO3 file upload handoff", () => {
     expect(deriveQueuedWorkspaceChanges(saved, typo3Origin).count).toBe(0);
     expect((await submit(grant.id)).status).toBe(404);
     expect(uploads).toHaveLength(1);
+  });
+
+  it.each(["receipt", "lost response"])("holds off deletion until an upload settles with a %s", async (outcome) => {
+    const grant = register();
+    if (!grant) throw new Error("Expected an upload grant");
+    const remove = () => DELETE(new NextRequest(APP_ORIGIN + "/api/conversations/owned", { method: "DELETE" }), {
+      params: Promise.resolve({ id: "owned" }),
+    });
+    const waiting = deferred<ServerResponse>();
+    const confirm = reply;
+    reply = waiting.resolve;
+    const upload = submit(grant.id);
+    const upstream = await waiting.promise;
+    const during = await remove();
+    if (outcome === "receipt") confirm(upstream);
+    else upstream.destroy();
+    const result = await upload;
+
+    expect(during.status).toBe(409);
+    expect(result.status).toBe(outcome === "receipt" ? 200 : 502);
+    expect((await getSavedMessages())[0].parts[0]).toMatchObject({
+      output: outcome === "receipt" ? { uid: 804 } : { _meta: { outcome: "unknown" } },
+    });
+    expect((await remove()).status).toBe(204);
   });
 
   it("retains a receipt when a late chat save still has the pending chooser", async () => {

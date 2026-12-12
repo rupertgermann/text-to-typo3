@@ -147,7 +147,7 @@ export async function deleteConversationForUser(
   userId: string,
   conversationId: string,
 ): Promise<"deleted" | "not_found" | "busy"> {
-  const release = tryAcquireConversation(userId, conversationId);
+  const release = tryAcquireConversation(userId, conversationId, "delete");
   if (!release) return "busy";
 
   try {
