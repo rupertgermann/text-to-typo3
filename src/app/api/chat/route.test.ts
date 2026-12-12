@@ -479,10 +479,14 @@ describe("chat route integration", () => {
     expect(chat.lastMessage?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ type: "text", text: "Recovered" })]));
   });
 
-  it.each(["truncated HTTPS response", "empty result"])("protects the first write and blocks its queued write after receiving an invalid reply (%s)", async (failure) => {
-    fakeMcp = await startFakeMcpServer(failure === "empty result"
-      ? { toolResults: { WriteTable: {} } }
-      : { https: true, truncateToolResponses: true });
+  it.each([
+    { failure: "truncated HTTPS response", options: { https: true, truncateToolResponses: true } },
+    { failure: "empty result", options: { toolResults: { WriteTable: {} } } },
+    { failure: "partial write", options: { toolResults: { WriteTable: {
+      isError: true, content: [{ type: "text", text: "Parent record created but error creating child records: Missing title" }],
+    } } } },
+  ])("protects the first write and blocks its queued write after receiving an invalid reply ($failure)", async ({ options }) => {
+    fakeMcp = await startFakeMcpServer(options);
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
       { chunks: [
         { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["sent", "queued"].map((id, index) => ({

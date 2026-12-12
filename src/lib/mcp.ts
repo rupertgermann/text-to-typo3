@@ -209,6 +209,8 @@ function getRecordIdentity(record: Record<string, unknown>) {
           ? record.recordTable
           : null;
 
+  if (record.action === "translate") return { table, uid: record.translationUid };
+
   // A generic id identifies a record only when paired with its table.
   const uid = record.uid ?? (table ? record.id : undefined) ?? record.recordUid ?? record.workspaceUid ?? record.newUid;
   return { table, uid };
@@ -252,7 +254,15 @@ function uploadHasSource(input: unknown): boolean {
 
 function writeTableOutcome(result: Record<string, unknown>, data: Record<string, unknown>) {
   if (result.isError === true || data.isError === true || result.success === false || data.success === false) {
-    return "rejected";
+    // WriteTable also sets isError after a parent or translation has been created.
+    // Only explicit pre-write rejections are safe to retry.
+    const first = Array.isArray(data.content) ? data.content[0] : undefined;
+    const reason = data.message ?? data.error ?? (isRecord(first) ? first.text : undefined);
+    const rejected = typeof reason === "string" && (
+      /^(?:Validation (?:error|failed)|Operation vetoed|Permission denied):/i.test(reason) ||
+      /^(?:Missing|Invalid) (?:required )?(?:title|field|input|parameter|action|argument)\b/i.test(reason)
+    );
+    return rejected ? "rejected" : "unknown";
   }
   if (result.error || data.error) return "unknown";
 
