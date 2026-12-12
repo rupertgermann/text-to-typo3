@@ -29,6 +29,7 @@ import {
 import { addWebSearchTool } from "@/lib/chat-tools";
 import {
   createModelTitleGenerator,
+  createWriteCheckpoint,
   persistResponseMessage,
 } from "@/lib/chat-turn-persistence";
 import { budgetModelMessages } from "@/lib/context-budget";
@@ -167,7 +168,7 @@ export async function streamChatExchange({
     const requireWriteApproval = !autoApproveWrites || turn.conversation.auto_approve_writes !== 1;
 
     const uploadScope = { userId, conversationId };
-    const execution = createMcpExecution(signal, uploadScope);
+    const execution = createMcpExecution(signal, uploadScope, (receipt) => checkpoint.record(receipt));
     let tools;
     try {
       if (nativeContinuation && providerResolution.providerKind !== "openai") {
@@ -224,6 +225,10 @@ export async function streamChatExchange({
             },
       );
 
+    const checkpoint = createWriteCheckpoint(
+      conversationId,
+      turn.continuationAssistantMessageId ? originalMessages.at(-1) : undefined,
+    );
     const modelInputMessages = prepareMessagesForModelInput(originalMessages);
     const modelMessages = await convertToModelMessages(
       modelInputMessages.map((message) => ({
@@ -288,7 +293,7 @@ export async function streamChatExchange({
       originalMessages: turn.continuationAssistantMessageId
         ? originalMessages
         : undefined,
-      generateId: () => crypto.randomUUID(),
+      generateId: () => checkpoint.id,
       onError: handleError,
       execute: async ({ writer }) => {
         const completedCalls = new Set<string>();
@@ -316,7 +321,8 @@ export async function streamChatExchange({
         }
       },
       onFinish: async ({ responseMessage, isAborted }) => {
-        const failed = streamFailed || isAborted || signal?.aborted || responseMessage.parts.some(
+        const parts = checkpoint.merge(responseMessage.parts);
+        const failed = streamFailed || isAborted || signal?.aborted || execution.hasUnknownOutcome() || parts.some(
           (part) => isToolUIPart(part) && part.state === "output-available" && hasUnknownWriteOutcome(part.output),
         );
         const tokenUsage = failed
@@ -324,9 +330,9 @@ export async function streamChatExchange({
           : normalizeLanguageModelUsage(await result.totalUsage);
         const { titleGeneration } = await persistResponseMessage({
           historyChange: failed ? null : turn.historyChange,
-          continuationAssistantMessageId: turn.continuationAssistantMessageId,
+          continuationAssistantMessageId: checkpoint.savedId,
           conversation: turn.conversation,
-          responseMessage,
+          responseMessage: { ...responseMessage, parts },
           titleGenerator: failed
             ? undefined
             : createModelTitleGenerator(providerResolution.model),

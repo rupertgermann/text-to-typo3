@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import { jsonSchema, tool, type ToolSet } from "ai";
+import { jsonSchema, tool, type ToolSet, type ToolUIPart } from "ai";
 import { getChangeTarget, getMcpOutputMeta, hasUnknownWriteOutcome, unknownWriteResult, type ChangeTarget } from "@/lib/mcp-outcome";
 import {
   containsUploadTicket, getMcpRecordContent, getMcpResultData, isRecord, localUploadResult,
@@ -92,12 +92,17 @@ class McpRpcError extends Error {
 }
 
 // One exchange owns this queue, so cached tools never share recovery state.
-export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadScope) {
+export function createMcpExecution(
+  signal?: AbortSignal,
+  uploadScope?: UploadScope,
+  recordWrite?: (part: Extract<ToolUIPart, { state: "output-available" }>) => void,
+) {
   let uncertain = false;
+  let checkpointFailed = false;
   let pendingUpload = false;
   let queue = Promise.resolve();
   return {
-    hasUnknownOutcome: () => uncertain,
+    hasUnknownOutcome: () => uncertain || checkpointFailed,
     hasPendingUpload: () => pendingUpload,
     wrap: (tools: ToolSet, readToolNames: string[]): ToolSet => Object.fromEntries(
       Object.entries(tools).map(([name, definition]) => {
@@ -109,6 +114,7 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
           execute: (input, options) => {
             const result = queue.then(async () => {
               if (signal?.aborted) return stoppedWriteResult(changeTarget);
+              if (checkpointFailed) return failedCheckpointResult(changeTarget);
               if (uncertain || pendingUpload) return {
                 isError: true,
                 content: [{ type: "text", text: uncertain
@@ -116,14 +122,33 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
                   : "Waiting for the local file upload before making further TYPO3 changes." }],
                 _meta: { operation: "write", outcome: "blocked", changeTarget },
               };
-              const output = await execute(input, {
-                ...options,
-                experimental_context: uploadScope,
-                abortSignal: signal && options.abortSignal ? AbortSignal.any([signal, options.abortSignal]) : signal ?? options.abortSignal,
-              });
-              uncertain ||= hasUnknownWriteOutcome(output);
-              pendingUpload ||= getMcpOutputMeta(output)?.outcome === "pending";
-              return output;
+              const call = {
+                type: `tool-${name}` as const,
+                state: "output-available" as const,
+                toolCallId: options.toolCallId,
+                input,
+              };
+              // An interrupted process must leave a non-replayable result even if the reply is lost.
+              try {
+                recordWrite?.({ ...call, output: unknownWriteResult(changeTarget) });
+              } catch {
+                checkpointFailed = true;
+                return failedCheckpointResult(changeTarget);
+              }
+              try {
+                const output = await execute(input, {
+                  ...options,
+                  experimental_context: uploadScope,
+                  abortSignal: signal && options.abortSignal ? AbortSignal.any([signal, options.abortSignal]) : signal ?? options.abortSignal,
+                });
+                recordWrite?.({ ...call, output });
+                uncertain ||= hasUnknownWriteOutcome(output);
+                pendingUpload ||= getMcpOutputMeta(output)?.outcome === "pending";
+                return output;
+              } catch {
+                uncertain = true;
+                return unknownWriteResult(changeTarget);
+              }
             });
             queue = result.then(() => undefined, () => undefined);
             return result;
@@ -131,6 +156,14 @@ export function createMcpExecution(signal?: AbortSignal, uploadScope?: UploadSco
         } satisfies ToolSet[string]];
       }),
     ),
+  };
+}
+
+function failedCheckpointResult(changeTarget?: ChangeTarget) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: "Not executed because the TYPO3 write could not be saved in this conversation." }],
+    _meta: { operation: "write", outcome: "blocked", changeTarget },
   };
 }
 
