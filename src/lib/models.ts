@@ -1,4 +1,4 @@
-import type { PublicCustomProvider, ResolvedCustomProvider } from "@/lib/user-settings";
+import type { PublicCustomProvider } from "@/lib/user-settings";
 
 type OpenAIModelsResponse = {
   data?: Array<{ id?: string }>;
@@ -263,53 +263,6 @@ export async function fetchOpenAIModels(
     }));
 }
 
-export async function listOpenAIModels(
-  apiKey: string,
-): Promise<AvailableModel[]> {
-  if (!apiKey) {
-    return [];
-  }
-
-  try {
-    return await fetchOpenAIModels(apiKey);
-  } catch {
-    return [];
-  }
-}
-
-export async function listLmStudioModels(
-  baseUrl: string,
-): Promise<AvailableModel[]> {
-  if (!baseUrl) {
-    return [];
-  }
-
-  return listOpenAICompatibleModels({
-    baseUrl,
-    displayName: "LM Studio",
-    id: "lmstudio",
-    provider: "lmstudio",
-  });
-}
-
-export async function listCustomProviderModels(
-  providers: ResolvedCustomProvider[],
-): Promise<AvailableModel[]> {
-  const providerModels = await Promise.all(
-    providers.map((provider) =>
-      listOpenAICompatibleModels({
-        apiKey: provider.apiKey,
-        baseUrl: provider.baseUrl,
-        displayName: provider.displayName,
-        id: provider.id,
-        provider: "custom",
-      }),
-    ),
-  );
-
-  return providerModels.flat().sort((a, b) => a.name.localeCompare(b.name));
-}
-
 export async function fetchOpenAICompatibleModels(
   providerConfig: OpenAICompatibleProviderConfig,
   signal?: AbortSignal,
@@ -353,16 +306,6 @@ export async function fetchOpenAICompatibleModels(
     })
     .filter((model): model is Exclude<LmStudioModelCandidate, null> => model !== null)
     .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-export async function listOpenAICompatibleModels(
-  providerConfig: OpenAICompatibleProviderConfig,
-): Promise<AvailableModel[]> {
-  try {
-    return await fetchOpenAICompatibleModels(providerConfig);
-  } catch {
-    return [];
-  }
 }
 
 export function getModelContextWindowLabel(

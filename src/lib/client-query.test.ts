@@ -3,9 +3,70 @@ import { deferred } from "@/test/deferred";
 import {
   createClientQueryStore,
   createDebouncedKeyDispatcher,
+  serializeClientQueryKey,
 } from "@/lib/client-query";
 
 describe("client query policy", () => {
+  it("refreshes only the current search when a chat finishes", async () => {
+    const store = createClientQueryStore();
+    const prefix = serializeClientQueryKey(["conversations"]).slice(0, -1);
+    const search = (term: string) => serializeClientQueryKey(["conversations", term]);
+    const previous = vi.fn(async () => ["old"]);
+    for (let i = 0; i < 10; i++) {
+      const key = search(String(i));
+      const unsubscribe = store.subscribe(key, () => {});
+      await store.fetchQuery(key, previous);
+      unsubscribe();
+      expect(store.getSnapshot(key).hasData).toBe(false);
+    }
+
+    const key = search("current");
+    const current = vi.fn(async () => ["new"]);
+    store.subscribe(key, () => {});
+    await store.fetchQuery(key, current);
+    await Promise.all(store.revalidate((key) => key.startsWith(prefix)));
+
+    expect(previous).toHaveBeenCalledTimes(10);
+    expect(current).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a queued refresh when leaving a search, even if it is reopened", async () => {
+    const store = createClientQueryStore();
+    const key = serializeClientQueryKey(["conversations", "first"]);
+    const stale = deferred<string[]>();
+    const fetchOld = vi.fn(() => stale.promise);
+    const unsubscribe = store.subscribe(key, () => {});
+    const reading = store.fetchQuery(key, fetchOld);
+    const refresh = store.revalidate();
+    unsubscribe();
+
+    store.subscribe(key, () => {});
+    await store.fetchQuery(key, async () => ["updated"]);
+    stale.resolve(["old"]);
+    await Promise.all([reading, ...refresh]);
+    expect(fetchOld).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot(key).data).toEqual(["updated"]);
+  });
+
+  it("rechecks a reopened search after a deletion during its first read", async () => {
+    const store = createClientQueryStore();
+    const key = serializeClientQueryKey(["conversations", "one"]);
+    const unsubscribe = store.subscribe(key, () => {});
+    await store.fetchQuery(key, async () => ["one"]);
+    unsubscribe();
+
+    store.subscribe(key, () => {});
+    const stale = deferred<string[]>();
+    const fetcher = vi.fn(async (): Promise<string[]> => [])
+      .mockImplementationOnce(() => stale.promise);
+    const reading = store.fetchQuery(key, fetcher);
+    store.mutate<string[]>(() => true, (rows) => rows?.filter((id) => id !== "one"));
+    stale.resolve(["one"]);
+    await reading;
+
+    expect(store.getSnapshot(key).data).toEqual([]);
+  });
+
   it("debounces query key updates into one notification per window", () => {
     vi.useFakeTimers();
     const onKey = vi.fn();
@@ -40,7 +101,10 @@ describe("client query policy", () => {
         }),
     );
 
+    const unsubscribe = store.subscribe("conversations:", () => {});
     const first = store.fetchQuery("conversations:", fetcher);
+    store.subscribe("conversations:", () => {});
+    unsubscribe();
     const second = store.fetchQuery("conversations:", fetcher);
 
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -83,6 +147,7 @@ describe("client query policy", () => {
 
   it.each(["success", "error"])("coalesces invalidations and awaits a fresh read after stale %s", async (outcome) => {
     const store = createClientQueryStore();
+    store.subscribe("settings", () => {});
     await store.fetchQuery("settings", async () => "A");
     const stale = deferred<string>();
     const fresh = deferred<string>();
@@ -108,6 +173,7 @@ describe("client query policy", () => {
 
   it("revalidates at the microtask boundary where the preceding read settles", async () => {
     const store = createClientQueryStore();
+    store.subscribe("settings", () => {});
     const response = deferred<string>();
     const fetcher = vi.fn(async () => "fresh").mockImplementationOnce(() => response.promise);
     const reading = store.fetchQuery("settings", fetcher);

@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fetchOpenAICompatibleModels,
+  fetchOpenAIModels,
   getModelContextWindowLabel,
   getModelContextWindowShortLabel,
   getSelectedModelSummary,
-  listOpenAIModels,
 } from "./models";
 
 afterEach(() => {
@@ -112,7 +112,7 @@ describe("OpenAI model catalog filtering", () => {
       }),
     );
 
-    const models = await listOpenAIModels("test-key");
+    const models = await fetchOpenAIModels("test-key");
 
     expect(seenSignals).toEqual([expect.any(AbortSignal)]);
     expect(models.map((model) => model.id)).toEqual([
