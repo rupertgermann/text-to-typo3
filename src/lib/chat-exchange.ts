@@ -70,7 +70,7 @@ export async function streamChatExchange({
   autoApproveWrites,
   conversationId,
   messageId,
-  signal,
+  signal: requestSignal,
   trigger,
   uiMessages,
 }: {
@@ -150,11 +150,16 @@ export async function streamChatExchange({
     }
 
     const userSettings = await getResolvedUserSettings(userId);
+    const providerFailure = new AbortController();
+    const signal = requestSignal
+      ? AbortSignal.any([requestSignal, providerFailure.signal])
+      : providerFailure.signal;
     let providerResolution;
     try {
       providerResolution = resolveChatProvider({
         envOpenAiApiKey: env.OPENAI_API_KEY,
         settings: userSettings,
+        signal,
       });
     } catch (error) {
       if (error instanceof ChatProviderResolutionError) {
@@ -197,7 +202,7 @@ export async function streamChatExchange({
 
     if (!nativeContinuation) tools = addWebSearchTool({ providerResolution, tools });
 
-    if (signal?.aborted) return new Response(null, { status: 204 });
+    if (signal.aborted) return new Response(null, { status: 204 });
 
     try {
       turn.claimApproval?.();
@@ -248,7 +253,7 @@ export async function streamChatExchange({
             part.state === "approval-responded" && part.approval.approved,
         )
       : [];
-    if (signal?.aborted) return new Response(null, { status: 204 });
+    if (signal.aborted) return new Response(null, { status: 204 });
 
     // Stop new work without aborting the SDK stream that records dispatched writes.
     const result = streamText({
@@ -256,7 +261,8 @@ export async function streamChatExchange({
       maxRetries: 0,
       system: [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n"),
       messages: budgetedModelMessages,
-      stopWhen: [stepCountIs(nativeContinuation ? 1 : maxSteps), () => Boolean(signal?.aborted) || execution.hasUnknownOutcome()],
+      onError: ({ error }) => providerFailure.abort(error),
+      stopWhen: [stepCountIs(nativeContinuation ? 1 : maxSteps), () => signal.aborted || execution.hasUnknownOutcome()],
       tools,
       experimental_transform: () => new TransformStream({
         transform(chunk, controller) {
@@ -272,7 +278,7 @@ export async function streamChatExchange({
         },
       }),
       prepareStep: ({ stepNumber, steps }) => {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         return getAgentLoopStepOptions({
           isChatCompletionsPath: providerResolution.isChatCompletionsPath,
           userText: turn.userText,
@@ -322,7 +328,7 @@ export async function streamChatExchange({
       },
       onFinish: async ({ responseMessage, isAborted }) => {
         const parts = checkpoint.merge(responseMessage.parts);
-        const failed = streamFailed || isAborted || signal?.aborted || execution.hasUnknownOutcome() || parts.some(
+        const failed = streamFailed || isAborted || signal.aborted || execution.hasUnknownOutcome() || parts.some(
           (part) => isToolUIPart(part) && part.state === "output-available" && hasUnknownWriteOutcome(part.output),
         );
         const tokenUsage = failed

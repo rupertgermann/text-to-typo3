@@ -13,6 +13,7 @@ type FakeUsage = {
 
 type FakeChatResponse = {
   chunks: unknown[];
+  stall?: "before-headers" | "after-chunks";
 };
 
 export type FakeOpenAICompatibleServer = {
@@ -163,6 +164,7 @@ export async function startFakeOpenAICompatibleServer({
         return;
       }
 
+      if (scriptedResponse.stall === "before-headers") return;
       if (chatRequest.stream !== true) {
         response.writeHead(200, { "Content-Type": "application/json" });
         response.end(JSON.stringify(toChatCompletion(scriptedResponse)));
@@ -177,6 +179,7 @@ export async function startFakeOpenAICompatibleServer({
       for (const chunk of scriptedResponse.chunks) {
         response.write(`data: ${JSON.stringify(chunk)}\n\n`);
       }
+      if (scriptedResponse.stall === "after-chunks") return;
       response.write("data: [DONE]\n\n");
       response.end();
       return;

@@ -140,44 +140,69 @@ describe("chat route integration", () => {
     expect((await latestAssistantMessage(conversationId))?.tool_calls).toContain('"outcome":"blocked"');
   });
 
-  it("does not dispatch a write or another model step after SDK Stop", async () => {
+  it.each([false, true])("releases a stalled model request on Stop (after a completed write: %s)", async (afterWrite) => {
+    const conversationId = afterWrite ? "stop-after-write" : "stop-before-headers";
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
-      createToolCallResponse({ toolCallId: "after-stop", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages", data: { title: "After stop" } }) }),
-      createTextResponse({ text: "Created after stop" }),
+      ...(afterWrite ? [createToolCallResponse({ toolCallId: "created", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages" }) })] : []),
+      { chunks: [], stall: "before-headers" },
+      createTextResponse({ text: "New turn" }),
     ] });
-    await seedTokenModeConversation({ conversationId: "stop-audit", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Stopped", autoApproveWrites: true });
-    const entered = deferred<void>();
-    const resume = deferred<void>();
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).startsWith(fakeModel!.url) && String(input).endsWith("/chat/completions")) {
-        entered.resolve();
-        await resume.promise;
-      }
-      return realFetch(input, init);
-    });
-    const chat = new Chat({ transport: stoppableTransport("stop-audit", { autoApproveWrites: true }) });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Stop", autoApproveWrites: true });
+    const chat = new Chat({ transport: stoppableTransport(conversationId, { autoApproveWrites: true }) });
     const sending = chat.sendMessage({ text: "Create a page" });
-    await entered.promise;
-    try {
-      await chat.stop();
-      expect(fakeMcp.toolCalls).toHaveLength(0);
-      await vi.waitFor(() => expect(chat.status).toBe("ready"));
-    } finally {
-      resume.resolve();
-    }
+    await vi.waitFor(() => expect(fakeModel!.chatRequests).toHaveLength(afterWrite ? 2 : 1));
+    await chat.stop();
     await sending;
-    await vi.waitFor(async () => expect(await latestAssistantMessage("stop-audit")).not.toBeNull());
-    expect(fakeMcp.toolCalls).toHaveLength(0);
-    expect(fakeModel.chatRequests).toHaveLength(1);
-    expect((await latestAssistantMessage("stop-audit"))?.tool_calls).toContain("Not executed because generation was stopped");
+
+    const later = await vi.waitFor(async () => {
+      const response = await postChat({ conversationId, text: "New turn" });
+      expect(response.status).toBe(200);
+      return response;
+    });
+    expect(await later.text()).toContain("New turn");
+    expect(fakeMcp.toolCalls).toHaveLength(afterWrite ? 1 : 0);
+    if (afterWrite) {
+      expect((await persistedUiMessages(conversationId))[1]?.parts).toContainEqual(
+        expect.objectContaining({ toolCallId: "created", state: "output-available", output: expect.objectContaining({ uid: 123 }) }),
+      );
+    }
   });
 
-  it.each(["new", "edit", "regenerate"])("retains an in-flight write and blocks queued writes after Stop during %s", async (kind) => {
+  it.each(["before-headers", "after-chunks"] as const)("ends a stalled provider at its deadline without Stop (%s)", async (stall) => {
+    const conversationId = `deadline-${stall}`;
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
-      { chunks: [
+      { ...createToolCallResponse({ toolCallId: "created", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages" }) }), stall },
+      createTextResponse({ text: "Next prompt" }),
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Deadline", autoApproveWrites: true });
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    const chat = new Chat({ transport: stoppableTransport(conversationId, { autoApproveWrites: true }) });
+    const sending = chat.sendMessage({ text: "Create a page" });
+    await vi.waitFor(() => expect(fakeModel!.chatRequests).toHaveLength(1));
+    if (stall === "after-chunks") {
+      await vi.waitFor(() => expect(chat.lastMessage?.parts).toContainEqual(
+        expect.objectContaining({ toolCallId: "created", state: "output-available" }),
+      ));
+    }
+    deadline.abort(new DOMException("Deadline expired", "TimeoutError"));
+    await vi.waitFor(() => expect(chat.status).toBe("error"));
+    await sending;
+    expect(chat.error?.message).toContain("timed out");
+    const later = await postChat({ conversationId, text: "New turn" });
+    expect(later.status).toBe(200);
+    expect(await later.text()).toContain("Next prompt");
+    expect(fakeMcp.toolCalls).toHaveLength(stall === "after-chunks" ? 1 : 0);
+  });
+
+  it.each(["new", "edit", "regenerate", "deadline"])("retains an in-flight write and blocks queued writes on interruption (%s)", async (kind) => {
+    const deadline = new AbortController();
+    if (kind === "deadline") vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      { stall: kind === "new" || kind === "deadline" ? "after-chunks" : undefined, chunks: [
         { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["sent", "queued"].map((id, index) => ({
           index, id, type: "function", function: { name: "WriteTable", arguments: JSON.stringify({ action: "create", table: "pages" }) },
         })) }, finish_reason: null }] },
@@ -186,7 +211,7 @@ describe("chat route integration", () => {
       createTextResponse({ text: "New turn" }),
     ] });
     await seedTokenModeConversation({ conversationId: "stop-flight", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Stop", autoApproveWrites: true });
-    if (kind !== "new") await db.insert(messages).values([
+    if (kind === "edit" || kind === "regenerate") await db.insert(messages).values([
       { id: "stop-user", conversation_id: "stop-flight", role: "user", content: "Original question", created_at: 1 },
       { id: "stop-answer", conversation_id: "stop-flight", role: "assistant", content: "Original answer", created_at: 2 },
     ]);
@@ -220,9 +245,10 @@ describe("chat route integration", () => {
       : chat.sendMessage({ ...(kind === "edit" ? { messageId: "stop-user" } : {}), text: "Create pages" });
     await entered.promise;
     try {
-      await chat.stop();
+      if (kind === "deadline") deadline.abort(new DOMException("Deadline expired", "TimeoutError"));
+      else await chat.stop();
       await sending;
-      expect(chat.status).toBe("ready");
+      expect(chat.status).toBe(kind === "deadline" ? "error" : "ready");
       expect(fakeMcp.toolCalls).toHaveLength(1);
       expect((await postChat({ conversationId: "stop-flight", text: "Too early" })).status).toBe(409);
       expect((await deleteChat("stop-flight")).status).toBe(409);
@@ -255,35 +281,26 @@ describe("chat route integration", () => {
 
   it.each(["edit", "regenerate"])("preserves original history when Stop interrupts a text-only %s", async (kind) => {
     fakeMcp = await startFakeMcpServer();
-    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Canceled replacement" })] });
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [{
+      chunks: createTextResponse({ text: "Partial replacement" }).chunks.slice(0, 1),
+      stall: "after-chunks",
+    }] });
     await seedTokenModeConversation({ conversationId: "stop-history", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Stop" });
     await db.insert(messages).values([
       { id: "original-user", conversation_id: "stop-history", role: "user", content: "Original question", created_at: 1 },
       { id: "original-answer", conversation_id: "stop-history", role: "assistant", content: "Original answer", created_at: 2 },
     ]);
     const before = await persistedUiMessages("stop-history");
-    const entered = deferred<void>();
-    const resume = deferred<void>();
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/chat/completions")) {
-        entered.resolve();
-        await resume.promise;
-      }
-      return realFetch(input, init);
-    });
     const chat = new Chat({ transport: stoppableTransport("stop-history"), messages: before });
     const sending = kind === "edit"
       ? chat.sendMessage({ messageId: "original-user", text: "Changed question" })
       : chat.regenerate({ messageId: "original-answer" });
-    await entered.promise;
-    try {
-      await chat.stop();
-    } finally {
-      resume.resolve();
-    }
+    await vi.waitFor(() => expect(chat.messages.at(-1)?.parts).toContainEqual(
+      expect.objectContaining({ type: "text", text: "Partial replacement" }),
+    ));
+    await chat.stop();
     await sending;
-    await vi.waitFor(async () => expect((await latestAssistantMessage("stop-history"))?.content).toBe("Canceled replacement"));
+    await vi.waitFor(async () => expect((await latestAssistantMessage("stop-history"))?.content).toBe("Partial replacement"));
     expect((await persistedUiMessages("stop-history")).slice(0, 2)).toEqual(before);
     expect(fakeMcp.toolCalls).toHaveLength(0);
   });

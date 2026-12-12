@@ -1,5 +1,5 @@
 import { createOpenAI } from "@ai-sdk/openai";
-import type { LanguageModel } from "ai";
+import { wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from "ai";
 import { getEnv } from "@/lib/env";
 import {
   DEFAULT_CHAT_MODEL_ID,
@@ -44,12 +44,55 @@ export function resolveCustomProviderSelection(
   return provider ? { provider, remoteModelId: parsed.remoteModelId } : null;
 }
 
+const MODEL_REQUEST_TIMEOUT_MS = 5 * 60_000;
+
+function interruptibleProvider(signal?: AbortSignal): LanguageModelMiddleware {
+  return {
+    specificationVersion: "v3",
+    async transformParams({ params }) {
+      // Cancel only the provider request, leaving SDK tool execution independent.
+      return {
+        ...params,
+        abortSignal: AbortSignal.any([
+          AbortSignal.timeout(MODEL_REQUEST_TIMEOUT_MS),
+          signal,
+          params.abortSignal,
+        ].filter((source) => source !== undefined)),
+      };
+    },
+    async wrapStream({ doStream }) {
+      const result = await doStream();
+      const reader = result.stream.getReader();
+      return {
+        ...result,
+        stream: new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) controller.close();
+              else controller.enqueue(value);
+            } catch (error) {
+              // A rejected stream would tear down the SDK's parallel tool-result
+              // stream. An error part lets it drain already-dispatched writes.
+              controller.enqueue({ type: "error", error });
+              controller.close();
+            }
+          },
+          cancel: (reason) => reader.cancel(reason),
+        }),
+      };
+    },
+  };
+}
+
 export function resolveChatProvider({
   envOpenAiApiKey = getEnv().OPENAI_API_KEY,
   settings,
+  signal,
 }: {
   envOpenAiApiKey?: string | null;
   settings: ResolvedUserSettings;
+  signal?: AbortSignal;
 }): ChatProviderResolution {
   const configuredModelId = settings.modelId || DEFAULT_CHAT_MODEL_ID;
   const parsedCustomModel = parseCustomModelId(configuredModelId);
@@ -102,7 +145,7 @@ export function resolveChatProvider({
     contextWindow:
       settings.modelContextWindow ?? getModelContextWindowHint(modelId, providerKind),
     isChatCompletionsPath,
-    model,
+    model: wrapLanguageModel({ model, middleware: interruptibleProvider(signal) }),
     modelId,
     provider,
     providerKind,

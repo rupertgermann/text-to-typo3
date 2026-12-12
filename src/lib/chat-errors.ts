@@ -16,6 +16,10 @@ export function getChatErrorMessage(
     return "TYPO3 MCP endpoint unreachable. Check Settings.";
   }
 
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return "Model provider timed out. Check for completed TYPO3 changes before retrying.";
+  }
+
   if (status === 401 || status === 403) {
     return "Model provider authentication failed. Check the configured API key.";
   }
