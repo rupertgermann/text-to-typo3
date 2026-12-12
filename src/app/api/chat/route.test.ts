@@ -5,6 +5,7 @@ import { DefaultChatTransport, isToolUIPart, type UIMessage } from "ai";
 import { Chat } from "@ai-sdk/react";
 import { NextRequest } from "next/server";
 import { POST } from "./route";
+import { deriveQueuedWorkspaceChanges } from "@/components/chat/tool-rendering";
 import { DELETE as deleteConversation } from "../conversations/[id]/route";
 import * as authentication from "@/lib/auth";
 import { GET as exportConversation } from "../conversations/[id]/export/route";
@@ -478,31 +479,46 @@ describe("chat route integration", () => {
     expect(chat.lastMessage?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ type: "text", text: "Recovered" })]));
   });
 
-  it("persists a truncated HTTPS write, blocks its queued write, and releases admission", async () => {
-    fakeMcp = await startFakeMcpServer({ https: true, truncateToolResponses: true });
+  it.each(["truncated HTTPS response", "empty result"])("protects the first write and blocks its queued write after receiving an invalid reply (%s)", async (failure) => {
+    fakeMcp = await startFakeMcpServer(failure === "empty result"
+      ? { toolResults: { WriteTable: {} } }
+      : { https: true, truncateToolResponses: true });
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
       { chunks: [
-        { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["tls-sent", "tls-queued"].map((id, index) => ({
+        { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["sent", "queued"].map((id, index) => ({
           index, id, type: "function", function: { name: "WriteTable", arguments: JSON.stringify({ action: "create", table: "pages" }) },
         })) }, finish_reason: null }] },
         { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
       ] },
       createTextResponse({ text: "Next turn" }),
     ] });
-    await seedTokenModeConversation({ conversationId: "tls-write", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "TLS write", autoApproveWrites: true });
-    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "tls-write", autoApproveWrites: true }, fetch: async (input, init) => POST(new NextRequest(String(input), { ...init, signal: init?.signal ?? undefined })) });
+    await seedTokenModeConversation({ conversationId: "queued-writes", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Queued writes", autoApproveWrites: true });
+    const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "queued-writes", autoApproveWrites: true }, fetch: async (input, init) => POST(new NextRequest(String(input), { ...init, signal: init?.signal ?? undefined })) });
     const chat = new Chat({ transport });
     await chat.sendMessage({ text: "Create two pages" });
 
     expect(chat.error).toBeUndefined();
     expect(fakeMcp.toolCalls).toHaveLength(1);
     expect(fakeModel.chatRequests).toHaveLength(1);
-    const saved = await persistedUiMessages("tls-write");
+    expect(deriveQueuedWorkspaceChanges(chat.messages, fakeMcp.url).count).toBe(0);
+    expect(JSON.stringify(chat.lastMessage?.parts)).toContain("The TYPO3 write outcome is unknown");
+    const saved = await persistedUiMessages("queued-writes");
+    expect(deriveQueuedWorkspaceChanges(saved, fakeMcp.url).count).toBe(0);
     expect(saved.at(-1)?.parts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ toolCallId: "tls-sent", state: "output-available", output: expect.objectContaining({ _meta: { operation: "write", outcome: "unknown", changeTarget: "workspace" } }) }),
-      expect.objectContaining({ toolCallId: "tls-queued", state: "output-available", output: expect.objectContaining({ _meta: { operation: "write", outcome: "blocked", changeTarget: "workspace" } }) }),
+      expect.objectContaining({ toolCallId: "sent", state: "output-available", output: expect.objectContaining({ _meta: { operation: "write", outcome: "unknown", changeTarget: "workspace" } }) }),
+      expect.objectContaining({ toolCallId: "queued", state: "output-available", output: expect.objectContaining({ _meta: { operation: "write", outcome: "blocked", changeTarget: "workspace" } }) }),
     ]));
-    const next = await postChat({ conversationId: "tls-write", text: "Continue" });
+    const exported = await exportConversation(new NextRequest("http://localhost/api/conversations/queued-writes/export"), {
+      params: Promise.resolve({ id: "queued-writes" }),
+    });
+    expect(await exported.text()).toContain("The TYPO3 write outcome is unknown");
+    for (const action of ["retry", "edit", "regenerate"]) {
+      const reloaded = new Chat({ transport, messages: saved });
+      if (action === "regenerate") await reloaded.regenerate({ messageId: saved.at(-1)?.id, ...replacementOptions(reloaded) });
+      else await reloaded.sendMessage({ messageId: saved[0].id, parts: action === "retry" ? saved[0].parts : [{ type: "text", text: "Change it" }] }, replacementOptions(reloaded));
+      expect(reloaded.error?.message).toContain("Check the TYPO3 workspace");
+    }
+    const next = await postChat({ conversationId: "queued-writes", text: "Continue" });
     expect(next.status).toBe(200);
     expect(await next.text()).toContain("Next turn");
     expect(fakeMcp.toolCalls).toHaveLength(1);
