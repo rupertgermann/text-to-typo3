@@ -160,7 +160,7 @@ it("keeps the draft and explains how to fix an incomplete LM Studio selection", 
   const message = "Enter the LM Studio base URL in Settings or select a model from another provider.";
   hooks.chat = null;
   vi.stubGlobal("fetch", async () => Response.json({
-    error: { code: "bad_request", message },
+    error: { code: "missing_lm_studio_url" },
   }, { status: 400 }));
   draw().find((node) => node.type === "textarea")!.props.onChange!({ target: { value: "Local draft" } });
   await draw().find((node) => node.type === "form")!.props.onSubmit!({ preventDefault() {} });

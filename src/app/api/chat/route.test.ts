@@ -620,6 +620,7 @@ describe("chat route integration", () => {
 
   it("blocks chat for an incomplete saved LM Studio selection even with an OpenAI key", async () => {
     fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Continued" })] });
     const conversationId = "incomplete-local";
     await seedTokenModeConversation({
       conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: "", title: "Local only",
@@ -634,7 +635,8 @@ describe("chat route integration", () => {
     const realFetch = globalThis.fetch;
     const outbound = vi.fn(async () => new Response(null, { status: 400 }));
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
-      String(input).startsWith(fakeMcp!.url) ? realFetch(input, init) : outbound(),
+      String(input).startsWith(fakeMcp!.url) || String(input).startsWith(fakeModel!.url)
+        ? realFetch(input, init) : outbound(),
     );
 
     const response = await postChat({ conversationId, text: "Continue the draft" });
@@ -642,7 +644,20 @@ describe("chat route integration", () => {
 
     expect(outbound).not.toHaveBeenCalled();
     expect(response.status).toBe(400);
-    expect(JSON.parse(body).error.message).toMatch(/LM Studio.*URL.*another provider/i);
+    expect(await persistedUiMessages(conversationId)).toHaveLength(1);
+    expect(JSON.parse(body).error).toMatchObject({
+      code: "missing_lm_studio_url", message: expect.stringMatching(/LM Studio.*URL.*another provider/i),
+    });
+
+    await db.update(userSettings).set({ lmstudio_base_url: fakeModel.url });
+    const resubmitted = await postChat({ conversationId, text: "Continue the draft" });
+    await resubmitted.text();
+    expect((await persistedUiMessages(conversationId)).map((row) => row.parts)).toMatchObject([
+      [{ text: "Synthetic local draft" }],
+      [{ text: "Continue the draft" }],
+      expect.arrayContaining([expect.objectContaining({ text: "Continued" })]),
+    ]);
+    expect(outbound).not.toHaveBeenCalled();
   });
 
   it.each(["WriteTable", "UploadFile"])("retires a saved hosted %s approval and accepts a fresh turn", async (name) => {

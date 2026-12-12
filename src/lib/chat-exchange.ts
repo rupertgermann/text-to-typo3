@@ -157,9 +157,9 @@ export async function streamChatExchange({
       });
     } catch (error) {
       if (error instanceof ChatProviderResolutionError) {
-        // Retry needs a saved user message after provider or MCP setup failures.
-        turn.newSubmission?.save();
-        return badRequest(error.message);
+        // The composer restores an unsent local draft. Other failures offer Retry on a saved message.
+        if (error.code !== "missing_lm_studio_url") turn.newSubmission?.save();
+        return badRequest(error.message, error.code);
       }
 
       throw error;

@@ -959,7 +959,7 @@ function getChatErrorDisplayMessage(error: Error): string {
   const unknownStorageWrite = getUnknownWriteMessage("storage");
   if (error.message.includes(unknownStorageWrite)) return unknownStorageWrite;
   if (error.message.includes(UNKNOWN_WRITE_MESSAGE)) return UNKNOWN_WRITE_MESSAGE;
-  if (error.message.includes(MISSING_LM_STUDIO_URL)) return MISSING_LM_STUDIO_URL;
+  if (error.message.includes('"missing_lm_studio_url"')) return MISSING_LM_STUDIO_URL;
   if (shouldRestoreDraft(error)) {
     return error.message.includes('"completed_tool_results"')
       ? "Completed TYPO3 changes are saved. Continue with a new message."
@@ -979,7 +979,7 @@ function isHistoryConflict(error: Error): boolean {
 function shouldRestoreDraft(error: Error): boolean {
   return isHistoryConflict(error) ||
     error.message.includes('"context_window_exceeded"') ||
-    error.message.includes(MISSING_LM_STUDIO_URL) ||
+    error.message.includes('"missing_lm_studio_url"') ||
     error.message.includes('"completed_tool_results"') ||
     error.message.includes('"conversation_busy"');
 }
