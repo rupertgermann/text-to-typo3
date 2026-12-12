@@ -12,13 +12,19 @@ In [#99](https://github.com/rupertgermann/text-to-typo3/issues/99), TYPO3 could 
 
 The route tests at that revision reopened SQLite through fresh modules at both interruption points. Retry, Edit and Regenerate returned HTTP 409 and the fake server saw one write. Once the first save could happen early, an assistant row alone no longer proved completion. At `rupertgermann/text-to-typo3@193b9d0`, the Stop and deletion tests waited for the queued result or background work instead.
 
+At `rupertgermann/text-to-typo3@e51f16a`, the server saved the [edited prompt](chat-history.md) and receipt together before dispatch. Killing the process at dispatch or after the result preserved the old history, edited text, PNG attachment and receipt. Each run sent one write. A successful edit removed the temporary draft in the transaction that replaced the original turn.
+
 For [#111](https://github.com/rupertgermann/text-to-typo3/issues/111), `rupertgermann/text-to-typo3@bcedf3e` applied Stop and the five-minute timeout to the model request. Aborting the entire stream could lose results from TYPO3. The server stopped new work while still recording replies to writes already sent.
 
 ## 2026-12-12 · Evidence of a write
 
-For [#108](https://github.com/rupertgermann/text-to-typo3/issues/108), `rupertgermann/text-to-typo3@9cd9d9c` required a positive record identifier to confirm a `WriteTable` result. A generic `id` counted only alongside a table name. Explicit failures meant rejection, while ambiguous replies required a workspace check.
+For [#108](https://github.com/rupertgermann/text-to-typo3/issues/108), `rupertgermann/text-to-typo3@9cd9d9c` required a positive record identifier to confirm a `WriteTable` result. A generic `id` counted only alongside a table name. Explicit failures meant rejection, while ambiguous replies required a workspace check. **The rejection rule was superseded below.**
+
+TYPO3 could report an error after creating a parent or translation. At `rupertgermann/text-to-typo3@d36dc15`, only recognized pre-write failures counted as rejections. Partial or ambiguous failures stopped the queue for a workspace check. Confirming a translation required a positive `translationUid`.
 
 The file chooser and the chat stream could finish in either order. For [#110](https://github.com/rupertgermann/text-to-typo3/issues/110), `rupertgermann/text-to-typo3@b2d5af4` recorded an unknown outcome before sending a local file. Later chat saves preserved the receipt by upload ID so that reloading could not revive the chooser after dispatch.
+
+At `rupertgermann/text-to-typo3@22ea9cb`, uploads could overlap chat and other uploads in the same process. Deleting the conversation returned HTTP 409 while an upload was in progress, protecting the record even if TYPO3’s reply was lost.
 
 ## 2026-12-12 · Pending decisions
 

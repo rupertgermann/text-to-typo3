@@ -10,6 +10,8 @@ Saving a provider could trigger model discovery immediately. For [#101](https://
 
 Removing a URL could silently redirect a local model request to OpenAI. For [#102](https://github.com/rupertgermann/text-to-typo3/issues/102), `rupertgermann/text-to-typo3@69e4b45` preserved the LM Studio selection when its URL was missing. Both saving settings and sending a chat required the editor to supply that URL or choose another provider.
 
+At `rupertgermann/text-to-typo3@14c658a`, the composer restored the draft on `missing_lm_studio_url`. A browser check found zero new message rows after rejection. Supplying the URL and resending saved one user message and one local reply.
+
 ## 2026-12-12 · Scaffold routing
 
 An explicit MCP URL could send changes to a different site from the one shown to the editor. For [#103](https://github.com/rupertgermann/text-to-typo3/issues/103), `rupertgermann/text-to-typo3@a5bfeee` checked both the shell and development environment files before provisioning. A conflicting site, MCP endpoint, access token or OAuth mode stopped setup and identified the setting by name. Stubbed commands verified that ordinary setup, forced refresh and dry runs left conflicting configurations untouched.
@@ -23,3 +25,5 @@ For [#114](https://github.com/rupertgermann/text-to-typo3/issues/114), `rupertge
 ## 2026-12-12 · Scaffold recovery
 
 For [#115](https://github.com/rupertgermann/text-to-typo3/issues/115), `rupertgermann/text-to-typo3@4b604df` saved credentials and the next step before each provisioning command. After a failure, a rerun reused the credentials and retried that step, so partial changes still warranted inspection. After completion, `--force` refreshed the generated files from saved state without repeating provisioning or hooks.
+
+DDEV rejected a new directory in the project root before Composer ran. At `rupertgermann/text-to-typo3@15cd016`, the scaffold kept the initial checkpoint in `.ddev/.codex-scaffold.json` and moved it to `.codex-scaffold/state.json` after `create-project` succeeded.

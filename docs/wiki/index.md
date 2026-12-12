@@ -2,9 +2,9 @@
 
 ## Application
 
-- [TYPO3 writes](typo3-writes.md) covers consent, pending approvals, uncertain outcomes and upload receipts.
-- [Chat history](chat-history.md) covers stale edits, search refreshes and small context windows.
-- [Connection changes](connection-changes.md) covers model routing, saved keys, sign-in, logout and scaffold conflicts.
+- [TYPO3 writes](typo3-writes.md) covers consent, pending approvals, partial writes, upload receipts and deletion during uploads.
+- [Chat history](chat-history.md) covers stale or interrupted edits, search refreshes and small context windows.
+- [Connection changes](connection-changes.md) covers LM Studio drafts, saved keys, sign-in, logout and DDEV scaffold recovery.
 
 ## Verification
 
