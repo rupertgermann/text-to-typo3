@@ -3,7 +3,11 @@ import { db } from "@/lib/db";
 import { userSettings, type UserSettings } from "@/lib/db/schema";
 import { encrypt, decrypt } from "@/lib/crypto";
 import { getEnv } from "@/lib/env";
-import { normalizeProviderBaseUrl } from "@/lib/models";
+import {
+  isLmStudioSelected,
+  MISSING_LM_STUDIO_URL,
+  normalizeProviderBaseUrl,
+} from "@/lib/models";
 
 export interface UserSettingsInput {
   modelId?: string | null;
@@ -305,7 +309,7 @@ function modelContextIdentity(settings: Pick<UserSettings,
   );
   const endpoint = provider
     ? ["custom", provider.baseUrl, provider.apiKey ? decrypt(provider.apiKey) : null]
-    : settings.lmstudio_base_url && settings.model_id === settings.lmstudio_model_id
+    : isLmStudioSelected(settings.model_id, settings.lmstudio_model_id)
       ? ["lmstudio", settings.lmstudio_base_url]
       : ["openai"];
   return JSON.stringify([settings.model_id, endpoint]);
@@ -338,6 +342,9 @@ export async function upsertUserSettings(
       input.lmstudioModelId === undefined
         ? existing?.lmstudio_model_id ?? null
         : normalizeNullableString(input.lmstudioModelId);
+    if (isLmStudioSelected(nextModelId, nextLmStudioModelId) && !nextLmStudioBaseUrl?.trim()) {
+      throw new UserSettingsValidationError(MISSING_LM_STUDIO_URL);
+    }
     const nextCustomProviders = normalizeCustomProviders(
       input.customProviders,
       existing?.custom_providers,

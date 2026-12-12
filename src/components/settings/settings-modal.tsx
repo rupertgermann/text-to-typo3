@@ -22,14 +22,17 @@ import {
 import { ModelSelector } from "@/components/settings/model-selector";
 import { CustomProviderEditor } from "@/components/settings/custom-provider-editor";
 import { useSettingsForm } from "@/components/settings/use-settings-form";
+import { getSelectedModelSummary, type SelectedModelSummary } from "@/lib/models";
 
 interface SettingsModalProps {
   displayName: string;
+  initialModel: SelectedModelSummary;
   typo3BaseUrl: string;
 }
 
 export function SettingsModal({
   displayName,
+  initialModel,
   typo3BaseUrl,
 }: SettingsModalProps) {
   const [open, setOpen] = useState(false);
@@ -37,11 +40,24 @@ export function SettingsModal({
     open,
     onSaved: () => setOpen(false),
   });
+  const selectedModel = form.settings ? getSelectedModelSummary(form.settings) : initialModel;
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => {
       if (!form.saving) setOpen(nextOpen);
     }}>
+      <div
+        className="hidden h-9 max-w-72 items-center gap-2 rounded-full border border-border/70 bg-card/80 px-3 text-sm md:flex"
+        title={selectedModel.id}
+      >
+        <span className="shrink-0 text-[11px] uppercase tracking-wide text-muted-foreground">
+          Model
+        </span>
+        <span className="truncate font-semibold">{selectedModel.name}</span>
+        <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
+          {selectedModel.providerName}
+        </span>
+      </div>
       <DialogTrigger
         render={
           <Button variant="outline" size="sm" className="h-9 gap-2">
@@ -198,14 +214,14 @@ export function SettingsModal({
                 <ConnectionResult status={form.mcpConnection} />
               </div>
             </section>
-
-            {form.error ? (
-              <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                {form.error}
-              </div>
-            ) : null}
           </fieldset>
         </ScrollArea>
+
+        {form.error ? (
+          <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {form.error}
+          </div>
+        ) : null}
 
         <DialogFooter>
           <Button
@@ -219,7 +235,7 @@ export function SettingsModal({
           <Button
             type="button"
             onClick={() => void form.handleSave()}
-            disabled={form.saving || !form.draftInitialized}
+            disabled={!form.canSave}
           >
             {form.saving ? "Saving..." : "Save settings"}
             <ArrowRight className="h-4 w-4" />

@@ -64,10 +64,29 @@ export function getModelCatalogTimeoutMs(): number {
 
 export const DEFAULT_CHAT_MODEL_ID = "gpt-5.4-mini";
 
+export const MISSING_LM_STUDIO_URL =
+  "Enter the LM Studio base URL in Settings or select a model from another provider.";
+
+export function parseCustomModelId(
+  modelId: string,
+): { providerId: string; remoteModelId: string } | null {
+  const match = /^custom:([^:]+):(.+)$/.exec(modelId);
+  return match ? { providerId: match[1], remoteModelId: match[2] } : null;
+}
+
+// Removing the URL does not change the editor's choice of provider.
+export function isLmStudioSelected(
+  modelId: string | null | undefined,
+  lmstudioModelId: string | null | undefined,
+): boolean {
+  const id = modelId || DEFAULT_CHAT_MODEL_ID;
+  return id === lmstudioModelId && !parseCustomModelId(id);
+}
+
 export interface SelectedModelSummary {
   id: string;
   name: string;
-  providerName: string | null;
+  providerName: string;
 }
 
 // Stable chat model IDs from https://developers.openai.com/api/docs/models
@@ -147,7 +166,6 @@ function buildDisplayName(id: string): string {
 
 export function getSelectedModelSummary({
   customProviders = [],
-  lmstudioBaseUrl,
   lmstudioModelId,
   modelId,
 }: {
@@ -157,9 +175,9 @@ export function getSelectedModelSummary({
   modelId?: string | null;
 }): SelectedModelSummary {
   const id = normalizeModelId(modelId || DEFAULT_CHAT_MODEL_ID);
-  const customModelMatch = /^custom:([^:]+):(.+)$/.exec(id);
+  const customModelMatch = parseCustomModelId(id);
   if (customModelMatch) {
-    const [, providerId, remoteModelId] = customModelMatch;
+    const { providerId, remoteModelId } = customModelMatch;
     const provider = customProviders.find((entry) => entry.id === providerId);
 
     return {
@@ -169,7 +187,7 @@ export function getSelectedModelSummary({
     };
   }
 
-  if (lmstudioBaseUrl && lmstudioModelId === id) {
+  if (isLmStudioSelected(id, lmstudioModelId)) {
     return { id, name: buildDisplayName(id), providerName: "LM Studio" };
   }
 
@@ -177,7 +195,7 @@ export function getSelectedModelSummary({
   return {
     id,
     name: openAIModel?.name ?? buildDisplayName(id),
-    providerName: openAIModel ? "OpenAI" : null,
+    providerName: "OpenAI",
   };
 }
 

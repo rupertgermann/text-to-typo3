@@ -10,8 +10,11 @@ import {
   UserSettingsValidationError,
 } from "@/lib/user-settings";
 import { listAvailableModelsForUser } from "@/lib/model-service";
-import { getOpenAIModelContextWindowHint } from "@/lib/models";
-import { parseCustomModelId } from "@/lib/chat-provider-resolution";
+import {
+  getOpenAIModelContextWindowHint,
+  isLmStudioSelected,
+  parseCustomModelId,
+} from "@/lib/models";
 
 type SettingsBody = {
   modelId?: unknown;
@@ -118,7 +121,7 @@ export const PATCH = withAuth(async (request: NextRequest, auth) => {
         const selectedModelId = expected.model_id;
         const selectedProvider = parseCustomModelId(selectedModelId ?? "")
           ? "custom"
-          : expected.lmstudio_base_url && selectedModelId === expected.lmstudio_model_id
+          : isLmStudioSelected(selectedModelId, expected.lmstudio_model_id)
             ? "lmstudio"
             : "openai";
         let modelContextWindow = selectedProvider === "openai" && selectedModelId

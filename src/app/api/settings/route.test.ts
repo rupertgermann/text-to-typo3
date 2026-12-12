@@ -267,6 +267,32 @@ describe("settings route", () => {
     expect(await response.json()).toMatchObject({ modelContextWindow: null });
   });
 
+  it("rejects clearing the active LM Studio URL until an explicit provider switch, even for the same model ID", async () => {
+    await seedLocalTokenUser();
+    const id = "gpt-6.2-sol";
+    await upsertUserSettings("local-token-user", {
+      modelId: id, lmstudioModelId: id, lmstudioBaseUrl: "http://local.invalid/v1",
+      openaiApiKey: "synthetic-openai-key",
+    });
+    const before = await (await GET()).json();
+    const outbound = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", outbound);
+
+    const rejected = await patch({ lmstudioBaseUrl: "  " });
+
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      error: { message: expect.stringMatching(/LM Studio.*URL.*another provider/i) },
+    });
+    expect(await (await GET()).json()).toEqual(before);
+    expect(outbound).not.toHaveBeenCalled();
+
+    const switched = await patch({ modelId: id, lmstudioModelId: null, lmstudioBaseUrl: null });
+    expect(switched.status).toBe(200);
+    expect(resolveChatProvider({ settings: await getResolvedUserSettings("local-token-user") }))
+      .toMatchObject({ providerKind: "openai", modelId: id });
+  });
+
   it("captures local model context windows when settings are saved", async () => {
     fakeModel = await startFakeOpenAICompatibleServer({
       chatResponses: [],
