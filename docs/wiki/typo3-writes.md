@@ -33,3 +33,11 @@ For [#109](https://github.com/rupertgermann/text-to-typo3/issues/109), `rupertge
 The SDK handled approvals before recording its first model step. For [#113](https://github.com/rupertgermann/text-to-typo3/issues/113), `rupertgermann/text-to-typo3@beff4cd` counted a successful write or a denial at that earlier point so the model could answer in text without another mandatory tool call.
 
 For [#105](https://github.com/rupertgermann/text-to-typo3/issues/105), `rupertgermann/text-to-typo3@1bfc174` extended workspace preview URL redaction to the editor’s approval feedback. Filtering tool inputs and outputs alone left that separate field exposed.
+
+## 2026-12-12 · Pre-merge review
+
+The independent review of [PR #119](https://github.com/rupertgermann/text-to-typo3/pull/119) reproduced three cases with disposable SQLite and fake services.
+
+- A provider reused `call_0` on a later step and erased a successful write receipt. At `rupertgermann/text-to-typo3@9b78cc8`, the app assigned a distinct ID before the SDK combined the streamed inputs and results. Retry then returned HTTP 409.
+- TYPO3 could validate inline records after creating the parent. At `rupertgermann/text-to-typo3@2a6ed44`, generic “Invalid input” and “Validation failed” messages ceased to qualify as evidence of rejection, superseding the broader matching at `rupertgermann/text-to-typo3@d36dc15`.
+- A proposal could exceed the [model budget](chat-history.md) when the editor tried to deny it. At `rupertgermann/text-to-typo3@c6fe0a4`, the app saved a fully denied batch locally if the model could not continue. A batch with any approval still had to fit before execution.
