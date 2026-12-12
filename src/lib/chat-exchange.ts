@@ -107,6 +107,10 @@ export async function streamChatExchange({
       userId,
       accessToken: auth.accessToken,
     });
+    if (turn.retireEarlierApproval) {
+      turn.claimApproval?.("Earlier write proposals were denied after the conversation moved on.");
+      return new Response(null, { status: 204 });
+    }
 
     const nativeApprovalNames = turn.nativeApprovalNames;
     const nativeContinuation = nativeApprovalNames.length > 0;

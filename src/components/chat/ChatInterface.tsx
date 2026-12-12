@@ -232,6 +232,11 @@ export function ChatInterface({
     [pendingApprovals],
   );
   const firstPendingApproval = pendingApprovals[0] ?? null;
+  const earlierProposal = firstPendingApproval && firstPendingApproval.message.id !== lastTranscriptMessage?.id
+    ? firstPendingApproval.message : null;
+  const approvalFailed = error && lastTranscriptMessage?.role === "assistant" &&
+    lastTranscriptMessage.parts.some((part) => isToolUIPart(part) && part.state === "approval-responded");
+  const canSend = !isBusy && !firstPendingApproval && !approvalFailed;
   const queuedWorkspaceChanges = useMemo(
     () => deriveQueuedWorkspaceChanges(messages, typo3BaseUrl),
     [messages, typo3BaseUrl],
@@ -303,7 +308,7 @@ export function ChatInterface({
   };
 
   const handleSubmit = async () => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     const text = input.trim();
     if (!text && attachments.length === 0) return;
 
@@ -366,7 +371,7 @@ export function ChatInterface({
   };
 
   const startEditing = (message: UIMessage) => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     setEditingMessageId(message.id);
     setInput(extractMessageText(message.parts));
     setAttachments(
@@ -378,7 +383,7 @@ export function ChatInterface({
 
   const retryLastUserMessage = async () => {
     const lastUserMessage = messages.findLast((message) => message.role === "user");
-    if (!lastUserMessage || submissionPending.current || isLoading) {
+    if (!lastUserMessage || submissionPending.current || !canSend) {
       return;
     }
 
@@ -393,12 +398,31 @@ export function ChatInterface({
     }, replacementOptions);
   };
 
-  const refreshConversation = async () => {
+  const refreshConversation = async (denyEarlier?: UIMessage) => {
     if (submissionPending.current || isLoading) return;
     submissionPending.current = true;
     setPreparing(true);
     setComposerError(null);
     try {
+      if (denyEarlier) {
+        // The SDK can only answer the last message. Deny this entire saved batch in place.
+        const parts = denyEarlier.parts.map((part) =>
+          isToolUIPart(part) && part.state === "approval-requested"
+            ? { ...part, state: "approval-responded", approval: { id: part.approval.id, approved: false } }
+            : part,
+        );
+        const denied = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversationId,
+            expectedLastMessageId: lastTranscriptMessage?.id,
+            messageId: denyEarlier.id,
+            messages: [{ ...denyEarlier, parts }],
+          }),
+        });
+        if (!denied.ok) throw new Error(await readApiErrorMessage(denied, "Failed to deny earlier proposals"));
+      }
       const response = await fetch(`/api/conversations/${conversationId}`, { cache: "no-store" });
       if (!response.ok) throw new Error(await readApiErrorMessage(response, "Failed to refresh conversation"));
       const saved = await response.json() as { messages: Message[] };
@@ -418,7 +442,7 @@ export function ChatInterface({
   };
 
   const regenerateMessage = async (messageId: string) => {
-    if (submissionPending.current || isLoading) return;
+    if (submissionPending.current || !canSend) return;
     submittedDraftRef.current = {
       regenerating: true,
       messages, input, attachments, editingMessageId,
@@ -629,9 +653,9 @@ export function ChatInterface({
                 <MessageBubble
                   key={message.id}
                   message={message}
-                  allowEdit={!isBusy}
+                  allowEdit={canSend}
                   allowRegenerate={
-                    !isBusy &&
+                    canSend &&
                     message.role === "assistant" &&
                     lastTranscriptMessage?.id === message.id
                   }
@@ -643,7 +667,10 @@ export function ChatInterface({
                       ? () => regenerateMessage(message.id)
                       : undefined
                   }
-                  onToolApprovalResponse={isBusy ? undefined : handleToolApprovalResponse}
+                  onToolApprovalResponse={
+                    isBusy || earlierProposal || message.id !== lastTranscriptMessage?.id
+                      ? undefined : handleToolApprovalResponse
+                  }
                   pendingApprovalToolCallIds={pendingApprovalToolCallIds}
                   typo3BaseUrl={typo3BaseUrl}
                   uploadControls={uploadControls}
@@ -658,7 +685,7 @@ export function ChatInterface({
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="space-y-2">
                       <p>{getChatErrorDisplayMessage(error)}</p>
-                      {isHistoryConflict(error) ? (
+                      {isHistoryConflict(error) || approvalFailed ? (
                         <Button
                           type="button"
                           variant="outline"
@@ -675,7 +702,7 @@ export function ChatInterface({
                           variant="destructive"
                           size="sm"
                           onClick={() => void retryLastUserMessage()}
-                          disabled={isBusy}
+                          disabled={!canSend}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                           Retry
@@ -702,7 +729,9 @@ export function ChatInterface({
           {firstPendingApproval ? (
             <div className="mx-auto mb-3 flex max-w-3xl flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-950 shadow-sm dark:border-amber-500/70 dark:bg-amber-950/40 dark:text-amber-100 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
-                <div className="font-medium">Write approval pending</div>
+                <div className="font-medium">
+                  {earlierProposal ? "Earlier writes can only be denied. Request them again if needed." : "Write approval pending"}
+                </div>
                 <button
                   type="button"
                   className="mt-0.5 max-w-full truncate text-left text-xs underline decoration-amber-700/40 underline-offset-2 hover:decoration-current dark:decoration-amber-200/40"
@@ -714,36 +743,49 @@ export function ChatInterface({
                     : ""}
                 </button>
               </div>
-              <div className="flex shrink-0 gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() =>
-                    handleToolApprovalResponse({
-                      id: firstPendingApproval.id,
-                      approved: true,
-                    })
-                  }
-                >
-                  Approve
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="border-amber-700/30 bg-background/80 text-amber-950 hover:bg-background dark:text-amber-100"
-                  disabled={isBusy}
-                  onClick={() =>
-                    handleToolApprovalResponse({
-                      id: firstPendingApproval.id,
-                      approved: false,
-                    })
-                  }
-                >
-                  Deny
-                </Button>
-              </div>
+              {earlierProposal ? (
+                <div className="flex shrink-0 gap-2">
+                  {composerError ? (
+                    <Button type="button" size="sm" variant="outline" disabled={isBusy} onClick={() => void refreshConversation()}>
+                      Refresh conversation
+                    </Button>
+                  ) : null}
+                  <Button type="button" size="sm" disabled={isBusy} onClick={() => void refreshConversation(earlierProposal)}>
+                    Deny earlier proposals
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex shrink-0 gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() =>
+                      handleToolApprovalResponse({
+                        id: firstPendingApproval.id,
+                        approved: true,
+                      })
+                    }
+                  >
+                    Approve
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="border-amber-700/30 bg-background/80 text-amber-950 hover:bg-background dark:text-amber-100"
+                    disabled={isBusy}
+                    onClick={() =>
+                      handleToolApprovalResponse({
+                        id: firstPendingApproval.id,
+                        approved: false,
+                      })
+                    }
+                  >
+                    Deny
+                  </Button>
+                </div>
+              )}
             </div>
           ) : null}
           <form onSubmit={handleSubmitEvent} className="mx-auto max-w-3xl">
@@ -874,7 +916,7 @@ export function ChatInterface({
                     <Button
                       type="submit"
                       size="icon"
-                      disabled={isBusy || (!input.trim() && attachments.length === 0)}
+                      disabled={!canSend || (!input.trim() && attachments.length === 0)}
                       title={
                         editingMessageId ? "Update message" : "Send message"
                       }
@@ -905,6 +947,9 @@ export function ChatInterface({
 }
 
 function getChatErrorDisplayMessage(error: Error): string {
+  if (error.message.includes('"approval_pending"')) {
+    return "Refresh to review pending writes before sending another message. Your draft will stay in the composer.";
+  }
   if (error.message.includes('"context_window_exceeded"') || error.message === CONTEXT_WINDOW_EXCEEDED) {
     return CONTEXT_WINDOW_EXCEEDED;
   }
@@ -928,7 +973,7 @@ function getChatErrorDisplayMessage(error: Error): string {
 }
 
 function isHistoryConflict(error: Error): boolean {
-  return error.message.includes('"conversation_changed"');
+  return error.message.includes('"conversation_changed"') || error.message.includes('"approval_pending"');
 }
 
 function shouldRestoreDraft(error: Error): boolean {

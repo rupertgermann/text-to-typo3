@@ -6,6 +6,7 @@ import {
   getTypo3McpUrl,
   createMcpExecution,
   listMcpToolNamesByOperation,
+  normalizeNativeMcpOutput,
   resetMcpCachesForTests,
 } from "@/lib/mcp";
 import { startFakeMcpServer, type FakeMcpServer } from "@/test/fake-mcp-server";
@@ -212,6 +213,35 @@ describe("MCP uncertain write execution", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+  });
+
+  const wrapped = (data: unknown) => ({ content: [{ type: "text", text: JSON.stringify(data) }] });
+
+  it.each([
+    { result: { isError: false }, outcome: "unknown" },
+    { result: { id: 42 }, outcome: "unknown" },
+    { result: { id: 42, table: "pages" }, outcome: "confirmed" },
+    { result: { content: [{ type: "text", text: "OK" }] }, outcome: "unknown" },
+    { result: wrapped({ message: "Something happened" }), outcome: "unknown" },
+    { result: wrapped({ uid: 0 }), outcome: "unknown" },
+    { result: { uid: 42, error: "Connection lost" }, outcome: "unknown" },
+    { result: { isError: true, message: "Missing title" }, outcome: "rejected" },
+    { result: wrapped({ isError: true, message: "Missing title" }), outcome: "rejected" },
+    { result: wrapped({ uid: 42, success: false, message: "Invalid title" }), outcome: "rejected" },
+    { result: { uid: 42 }, outcome: "confirmed" },
+    { result: wrapped({ table: "pages", recordUid: "42" }), outcome: "confirmed" },
+  ])("classifies WriteTable results as $outcome in both MCP paths ($result)", async ({ result, outcome }) => {
+    fakeMcp = await startFakeMcpServer({ toolResults: { WriteTable: result } });
+    stubTokenAuthEnv({ mcpUrl: fakeMcp.url });
+    const execution = createMcpExecution();
+    const tools = await getMcpTools({ sessionId: "receipt", accessToken: "", execution });
+    const bridge = await tools.WriteTable.execute?.({ table: "pages" }, { messages: [], toolCallId: "write" });
+    const native = normalizeNativeMcpOutput({ name: "WriteTable", output: JSON.stringify(result) }, "WriteTable", "write");
+    for (const output of [bridge, native]) {
+      expect(output).toMatchObject({ _meta: { operation: "write", changeTarget: "workspace", outcome } });
+      if (outcome !== "confirmed") expect(output).toMatchObject({ isError: true });
+    }
+    expect(execution.hasUnknownOutcome()).toBe(outcome === "unknown");
   });
 
   it("settles truncated HTTPS writes as unknown and blocks queued writes", async () => {
