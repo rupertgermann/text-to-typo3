@@ -197,7 +197,7 @@ pnpm db:studio
 - `pnpm db:migrate`: runs Drizzle migrations.
 - `pnpm db:studio`: opens Drizzle Studio for local database inspection.
 
-Database commands load Next.js environment files, including `.env.local`, so `DATABASE_PATH` selects the same database as the app. Exported environment variables take precedence.
+Database commands load Next.js environment files, including `.env.local`, and default to development when `NODE_ENV` is unset. Set `NODE_ENV=production` explicitly to use production settings. An exported `DATABASE_PATH` takes precedence over all environment files.
 
 ## Core User Flows
 
