@@ -59,9 +59,13 @@ export function createModelTitleGenerator(model: LanguageModel): TitleGenerator 
 
 type WriteReceipt = Extract<ToolUIPart, { state: "output-available" }>;
 
+type HistoryChange = (NonNullable<ChatTurnResolution["historyChange"]> & { checkpointUserId?: string }) | null;
+
 // Keep the receipts in the assistant message that will eventually hold the full reply.
-export function createWriteCheckpoint(conversationId: string, continuation?: UIMessage) {
+export function createWriteCheckpoint({ conversation, continuation, historyChange }: ChatTurnResolution) {
+  const conversationId = conversation.id;
   const id = continuation?.id ?? crypto.randomUUID();
+  let checkpointUserId: string | undefined;
   let savedId = continuation?.id ?? null;
   let writes = new Map<string, WriteReceipt>();
 
@@ -92,13 +96,28 @@ export function createWriteCheckpoint(conversationId: string, continuation?: UIM
         .run();
       if (updated.changes !== 1) throw new Error("Cannot save the TYPO3 write result.");
     } else {
-      db.insert(messages).values({ id, conversation_id: conversationId, role: "assistant", content: "", tool_calls }).run();
+      // Until an edit succeeds, keep the old history intact and append the edited
+      // request alongside its receipt in a single atomic insert.
+      const edit = historyChange?.userMessage;
+      const request = edit && {
+        id: crypto.randomUUID(), conversation_id: conversationId, role: "user",
+        content: extractMessageText(edit.parts), tool_calls: serializeMessageParts(edit.parts),
+      };
+      db.insert(messages).values([
+        ...(request ? [request] : []),
+        { id, conversation_id: conversationId, role: "assistant", content: "", tool_calls },
+      ]).run();
+      checkpointUserId = request?.id;
       savedId = id;
     }
     writes = next;
   }
 
-  return { id, record, merge, get savedId() { return savedId; } };
+  return {
+    id, record, merge,
+    get savedId() { return savedId; },
+    get historyChange(): HistoryChange { return historyChange && { ...historyChange, checkpointUserId }; },
+  };
 }
 
 export async function persistChatTurn({
@@ -114,7 +133,7 @@ export async function persistChatTurn({
 }: {
   assistantMessageId: string;
   assistantText: string;
-  historyChange?: ChatTurnResolution["historyChange"];
+  historyChange?: HistoryChange;
   continuationAssistantMessageId: string | null;
   conversation: Conversation;
   responseParts: UIMessage["parts"];
@@ -134,6 +153,12 @@ export async function persistChatTurn({
 
     db.transaction((tx) => {
       if (historyChange) {
+        // Remove the temporary copy only within the successful replacement transaction.
+        if (historyChange.checkpointUserId) {
+          tx.delete(messages)
+            .where(and(eq(messages.conversation_id, conversation.id), eq(messages.id, historyChange.checkpointUserId)))
+            .run();
+        }
         const latestMessage = tx
           .select({ id: messages.id })
           .from(messages)
@@ -258,7 +283,7 @@ export async function persistResponseMessage({
   continuationAssistantMessageId: string | null;
   conversation: Conversation;
   responseMessage: UIMessage;
-  historyChange?: ChatTurnResolution["historyChange"];
+  historyChange?: HistoryChange;
   titleGenerator?: TitleGenerator;
   tokenUsage: { inputTokens: number | null; outputTokens: number | null };
   userText: string;

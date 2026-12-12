@@ -229,10 +229,7 @@ export async function streamChatExchange({
 
     if (turn.newSubmission) originalMessages.push(turn.newSubmission.message);
 
-    const checkpoint = createWriteCheckpoint(
-      conversationId,
-      turn.continuation ?? undefined,
-    );
+    const checkpoint = createWriteCheckpoint(turn);
     const modelInputMessages = prepareMessagesForModelInput(originalMessages);
     const modelMessages = await convertToModelMessages(
       modelInputMessages.map((message) => ({
@@ -339,7 +336,7 @@ export async function streamChatExchange({
           ? { inputTokens: null, outputTokens: null }
           : normalizeLanguageModelUsage(await result.totalUsage);
         const { titleGeneration } = await persistResponseMessage({
-          historyChange: failed ? null : turn.historyChange,
+          historyChange: failed ? null : checkpoint.historyChange,
           continuationAssistantMessageId: checkpoint.savedId,
           conversation: turn.conversation,
           responseMessage: { ...responseMessage, parts },
