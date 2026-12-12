@@ -984,6 +984,76 @@ describe("chat route integration", () => {
     }
   });
 
+  it("keeps a second client from displacing pending decisions and accepts the follow-up after denial", async () => {
+    const conversationId = "pending-follow-up";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({ toolCallId: "pending", toolName: "WriteTable", argumentsJson: JSON.stringify({ table: "pages" }) }),
+      createTextResponse({ text: "Cancelled." }),
+      createTextResponse({ text: "Next answer." }),
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", modelContextWindow: 16_000 });
+    const transport = stoppableTransport(conversationId);
+    const chat = new Chat({ transport });
+    await chat.sendMessage({ text: "Create a page" });
+    const saved = await persistedUiMessages(conversationId);
+    const proposal = saved.at(-1)?.parts.find(isToolUIPart);
+    if (proposal?.state !== "approval-requested") throw new Error("Expected approval");
+
+    const blocked = await postChat({ conversationId, text: "What next?", autoApproveWrites: true });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: { code: "approval_pending" } });
+    expect(await persistedUiMessages(conversationId)).toEqual(saved);
+    expect(fakeModel.chatRequests).toHaveLength(1);
+
+    const reloaded = new Chat({ transport, messages: saved });
+    await reloaded.addToolApprovalResponse({ id: proposal.approval.id, approved: false });
+    await reloaded.sendMessage();
+    expect(reloaded.error).toBeUndefined();
+    await reloaded.sendMessage({ text: "What next?" });
+    expect(reloaded.error).toBeUndefined();
+    expect(reloaded.lastMessage?.parts).toContainEqual(expect.objectContaining({ text: "Next answer." }));
+    expect(fakeMcp.toolCalls).toEqual([]);
+  });
+
+  it("only accepts a complete denial of a stranded batch and continues without executing it", async () => {
+    const conversationId = "stranded";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Next answer." })] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", modelContextWindow: 16_000 });
+    const pending = ["one", "two"].map((id) => ({
+      type: "tool-WriteTable" as const, toolCallId: id, state: "approval-requested" as const,
+      input: { table: "pages", data: { title: id } }, approval: { id },
+    }));
+    await db.insert(messages).values([
+      { id: "original", conversation_id: conversationId, role: "user", content: "Create pages", created_at: 1 },
+      { id: "proposal", conversation_id: conversationId, role: "assistant", content: "", tool_calls: JSON.stringify(pending), created_at: 2 },
+      { id: "later", conversation_id: conversationId, role: "user", content: "What next?", created_at: 3 },
+    ]);
+    const before = await persistedUiMessages(conversationId);
+    const decide = (...decisions: boolean[]) => postChatMessages({
+      conversationId, messageId: "proposal", expectedLastMessageId: "later",
+      messages: [{ id: "proposal", role: "assistant", parts: decisions.map((approved, i) => ({
+        ...pending[i], state: "approval-responded", approval: { id: pending[i].approval.id, approved },
+      })) }],
+    });
+    expect((await postChat({ conversationId, text: "Hello" })).status).toBe(409);
+    expect((await decide(false)).status).toBe(400);
+    expect((await decide(false, true)).status).toBe(400);
+    expect(await persistedUiMessages(conversationId)).toEqual(before);
+    expect((await decide(false, false)).status).toBe(204);
+    const after = await persistedUiMessages(conversationId);
+    expect(after[1].parts.slice(0, 2)).toMatchObject([
+      { state: "output-denied", approval: { id: "one", approved: false } },
+      { state: "output-denied", approval: { id: "two", approved: false } },
+    ]);
+    expect(after.at(-1)).toEqual(before.at(-1));
+    expect(fakeModel.chatRequests).toEqual([]);
+    const next = await postChat({ conversationId, text: "Hello" });
+    expect(await next.text()).toContain("Next answer.");
+    expect(fakeMcp.toolCalls).toEqual([]);
+  });
+
   it.each([false, true])("claims an approval once across concurrent requests and later provider failure=%s", async (providerFails) => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [providerFails ? { chunks: [{ error: { message: "Provider failed", type: "server_error", code: "server_error" } }] } : createTextResponse({ text: "Write complete" }), createTextResponse({ text: "Next answer" })] });
