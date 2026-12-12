@@ -295,12 +295,15 @@ it.each(["edit", "regenerate", "retry"])("restores visible tool evidence when th
   expect(draw().some((node) => node.props.message?.id === "completed-assistant")).toBe(true);
 });
 
-it("restores a busy submission to the composer so Send submits a fresh user message", async () => {
+it.each([
+  { code: "conversation_busy", guidance: /draft is retained/i },
+  { code: "context_window_exceeded", guidance: /shorten.*larger context/i },
+])("restores a rejected draft and explains how to continue after $code", async ({ code, guidance }) => {
   const requests: Parameters<ChatTransport<UIMessage>["sendMessages"]>[0][] = [];
   hooks.chat = new Chat<UIMessage>({ onError: (error) => hooks.onError?.(error), transport: {
     sendMessages: async (request) => {
       requests.push(request);
-      if (requests.length === 1) throw new Error(JSON.stringify({ error: { code: "conversation_busy", message: "Wait for generation" } }));
+      if (requests.length === 1) throw new Error(JSON.stringify({ error: { code } }));
       return new ReadableStream({ start(controller) { controller.close(); } });
     },
     reconnectToStream: async () => null,
@@ -308,6 +311,7 @@ it("restores a busy submission to the composer so Send submits a fresh user mess
   draw().find((node) => node.type === "textarea")?.props.onChange?.({ target: { value: "New question" } });
   await draw().find((node) => node.type === "form")?.props.onSubmit?.({ preventDefault() {} });
   expect(hooks.chat.messages).toEqual([]);
+  expect(draw().some((node) => typeof node.props.children === "string" && guidance.test(node.props.children))).toBe(true);
   expect(draw().find((node) => node.type === "textarea")?.props.value).toBe("New question");
   await draw().find((node) => node.type === "form")?.props.onSubmit?.({ preventDefault() {} });
   expect(requests).toHaveLength(2);

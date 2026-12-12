@@ -35,7 +35,7 @@ describe("chat turn resolution", () => {
     testDatabase = null;
   });
 
-  it("resolves a submitted user message and persists it", async () => {
+  it("stages a submitted user message until the chat accepts it", async () => {
     const turn = await resolveChatTurn({
       conversationId: "conversation-turns",
       trigger: "submit-message",
@@ -49,10 +49,12 @@ describe("chat turn resolution", () => {
       userId: USER_ID,
     });
 
+    expect(await orderedMessages()).toHaveLength(0);
+    turn.newSubmission?.save();
     const rows = await orderedMessages();
 
     expect(turn.userText).toBe("Create a page");
-    expect(turn.continuationAssistantMessageId).toBeNull();
+    expect(turn.continuation).toBeNull();
     expect(rows).toHaveLength(1);
     expect(rows[0]?.id).toBe("incoming-user");
     expect(rows[0]?.role).toBe("user");
@@ -123,7 +125,7 @@ describe("chat turn resolution", () => {
     const rows = await orderedMessages();
 
     expect(turn.userText).toBe("Try again");
-    expect(turn.continuationAssistantMessageId).toBeNull();
+    expect(turn.continuation).toBeNull();
     expect(rows.map((message) => message.id)).toEqual(["regen-user", "regen-assistant"]);
   });
 
@@ -213,7 +215,7 @@ describe("chat turn resolution", () => {
     const parts = deserializeMessageParts(assistant?.tool_calls);
 
     expect(turn.userText).toBe("Write this");
-    expect(turn.continuationAssistantMessageId).toBe("approval-assistant");
+    expect(turn.continuation?.id).toBe("approval-assistant");
     expect(parts).toEqual([respondedPart]);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ModelMessage } from "ai";
+import { jsonSchema, tool, type ModelMessage } from "ai";
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   budgetModelMessages,
@@ -34,6 +34,31 @@ describe("context budgeting", () => {
         reservedOutputTokens: 1000,
       }),
     ).toBe(messages);
+  });
+
+  it("keeps a short exchange on a 4096-token model while allowing for instructions and tool schemas", () => {
+    const options = {
+      contextWindow: 4096,
+      reservedOutputTokens: 4096,
+      system: "s".repeat(3600),
+      tools: {
+        ReadTable: tool({
+          inputSchema: jsonSchema({ type: "object", description: "t".repeat(3600) }),
+        }),
+      },
+    };
+    const recent: ModelMessage[] = [
+      { role: "user", content: "Which page?" },
+      { role: "assistant", content: "Home" },
+      { role: "user", content: "Is it published?" },
+    ];
+    const history: ModelMessage[] = [
+      { role: "user", content: "Previous question" },
+      { role: "assistant", content: "a".repeat(6200) },
+      ...recent,
+    ];
+
+    expect(budgetModelMessages(history, options)).toEqual(recent);
   });
 
   it("condenses old oversized tool outputs before dropping turns", () => {
