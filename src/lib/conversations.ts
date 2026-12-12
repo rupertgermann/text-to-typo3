@@ -115,28 +115,6 @@ export async function getAssistantTokenUsage(
   };
 }
 
-export async function renameConversationForUser(
-  userId: string,
-  conversationId: string,
-  title: string,
-): Promise<Conversation | null> {
-  const conversation = await getConversationForUser(userId, conversationId);
-  if (!conversation) {
-    return null;
-  }
-
-  const [updated] = await db
-    .update(conversations)
-    .set({
-      title,
-      updated_at: Math.floor(Date.now() / 1000),
-    })
-    .where(eq(conversations.id, conversationId))
-    .returning();
-
-  return updated ?? null;
-}
-
 export async function updateConversationForUser(
   userId: string,
   conversationId: string,
