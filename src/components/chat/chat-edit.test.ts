@@ -221,6 +221,57 @@ it.each(["app", "native", "mixed"])("resumes %s tool approvals once all decision
   expect(sendMessages).toHaveBeenCalledOnce();
 });
 
+it.each(["edit", "retry"])("sends the last visible ID before %s trims history and keeps the draft through refresh", async (action) => {
+  const history: UIMessage[] = [
+    { id: "question", role: "user", parts: [{ type: "text", text: "Question" }, originalImage] },
+    { id: "answer", role: "assistant", parts: [{ type: "text", text: "Answer" }] },
+  ];
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations/edit") return Response.json({ messages: [
+      { id: "question", role: "user", content: "Question" },
+      { id: "answer", role: "assistant", content: "Answer" },
+      { id: "second-question", role: "user", content: "Another question" },
+      { id: "second-answer", role: "assistant", content: "Another answer" },
+    ] });
+    requests.push(JSON.parse(String(init?.body)));
+    if (requests.length === 1) return Response.json({ error: { code: "conversation_changed" } }, { status: 409 });
+    return createUIMessageStreamResponse({ stream: new ReadableStream({ start(controller) { controller.close(); } }) });
+  });
+  hooks.chat = new Chat<UIMessage>({
+    messages: history,
+    transport: new DefaultChatTransport(),
+    onError: (error) => hooks.onError?.(error),
+    onFinish: (info) => hooks.onFinish?.(info),
+  });
+  draw(true).find((node) => node.props.message?.id === "question")!.props.onEdit!();
+  draw().find((node) => node.type === "textarea")!.props.onChange!({ target: { value: "Keep my draft" } });
+  const submit = () => draw().find((node) => node.type === "form")!.props.onSubmit!({ preventDefault() {} });
+  if (action === "edit") await submit();
+  else {
+    hooks.initialError = new Error("Provider failed");
+    draw().find((node) => Array.isArray(node.props.children) && node.props.children.includes("Retry"))!.props.onClick!();
+    hooks.initialError = undefined;
+  }
+  await vi.waitFor(() => expect(hooks.chat?.error?.message).toContain("conversation_changed"));
+  expect(requests).toMatchObject([{ messageId: "question", expectedLastMessageId: "answer", autoApproveWrites: true, messages: [{ id: "question" }] }]);
+  expect(hooks.chat.messages).toEqual(history);
+  const expectDraft = () => {
+    const tree = draw();
+    expect(tree.find((node) => node.type === "textarea")!.props.value).toBe("Keep my draft");
+    expect(tree.some((node) => node.props.children === "page.png")).toBe(true);
+    expect(tree.some((node) => node.props.children === "Editing a previous message")).toBe(true);
+  };
+  expectDraft();
+  draw().find((node) => Array.isArray(node.props.children) && node.props.children.includes("Refresh conversation"))!.props.onClick!();
+  await vi.waitFor(() => expect(hooks.chat?.lastMessage?.id).toBe("second-answer"));
+  expect(hooks.chat.error).toBeUndefined();
+  expectDraft();
+  expect(requests).toHaveLength(1);
+  await submit();
+  expect(requests[1]).toMatchObject({ messageId: "question", expectedLastMessageId: "second-answer" });
+});
+
 it.each(["edit", "regenerate", "retry"])("restores visible tool evidence when the server refuses %s", async (action) => {
   const history: UIMessage[] = [
     { id: "original-user", role: "user", parts: [{ type: "text", text: "Create a page" }] },

@@ -19,6 +19,7 @@ export class ChatTurnResolutionError extends Error {
   constructor(
     message: string,
     public readonly status: 400 | 404 | 409,
+    public readonly code?: string,
   ) {
     super(message);
     this.name = "ChatTurnResolutionError";
@@ -48,6 +49,7 @@ function hasApprovalResponseParts(message: UIMessage): boolean {
 
 export async function resolveChatTurn({
   conversationId,
+  expectedLastMessageId,
   messageId,
   trigger,
   uiMessages,
@@ -55,6 +57,7 @@ export async function resolveChatTurn({
   accessToken,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   messageId?: string;
   trigger: ChatTurnTrigger;
   uiMessages: UIMessage[];
@@ -110,6 +113,7 @@ export async function resolveChatTurn({
 
   const resolved = await resolveSubmitTurn({
     conversationId,
+    expectedLastMessageId,
     lastMessage,
     messageId,
     accessToken,
@@ -124,6 +128,16 @@ export async function resolveChatTurn({
   };
 }
 
+function assertCurrentHistory(latestId: string | undefined, expectedId: string | undefined) {
+  if (latestId !== expectedId) {
+    throw new ChatTurnResolutionError(
+      "This conversation has changed. Refresh and review the latest messages before replacing history.",
+      409,
+      "conversation_changed",
+    );
+  }
+}
+
 async function resolveRegenerationTurn({
   conversationId,
   messageId,
@@ -134,33 +148,18 @@ async function resolveRegenerationTurn({
   accessToken?: string;
 }): Promise<Pick<ChatTurnResolution, "userText" | "historyChange">> {
   const existingMessages = await orderedConversationMessages(conversationId);
-  const latestAssistantIndex = existingMessages.findLastIndex(
-    (message) => message.role === "assistant",
-  );
-  const targetAssistantIndex = messageId
-    ? existingMessages.findIndex((message) => message.id === messageId)
-    : latestAssistantIndex;
-
-  if (
-    targetAssistantIndex === -1 ||
-    targetAssistantIndex !== latestAssistantIndex ||
-    targetAssistantIndex !== existingMessages.length - 1 ||
-    existingMessages[targetAssistantIndex]?.role !== "assistant"
-  ) {
+  const target = existingMessages.at(-1);
+  assertCurrentHistory(target?.id, messageId);
+  if (target?.role !== "assistant") {
     throw new ChatTurnResolutionError(
       "Only the latest assistant message can be regenerated",
       400,
     );
   }
 
-  await assertReplaceableHistory(
-    existingMessages.slice(targetAssistantIndex),
-    accessToken,
-  );
+  await assertReplaceableHistory([target], accessToken);
 
-  const precedingUserMessage = existingMessages
-    .slice(0, targetAssistantIndex)
-    .findLast((message) => message.role === "user");
+  const precedingUserMessage = existingMessages.findLast((message) => message.role === "user");
 
   if (!precedingUserMessage) {
     throw new ChatTurnResolutionError(
@@ -172,7 +171,7 @@ async function resolveRegenerationTurn({
   return {
     userText: precedingUserMessage.content,
     historyChange: {
-      removeMessageIds: [existingMessages[targetAssistantIndex].id],
+      removeMessageIds: [target.id],
       userMessage: null,
     },
   };
@@ -321,11 +320,13 @@ async function resolveApprovalContinuationTurn({
 
 async function resolveSubmitTurn({
   conversationId,
+  expectedLastMessageId,
   lastMessage,
   messageId,
   accessToken,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   lastMessage: UIMessage | undefined;
   messageId?: string;
   accessToken?: string;
@@ -347,6 +348,7 @@ async function resolveSubmitTurn({
 
   if (messageId) {
     const existingMessages = await orderedConversationMessages(conversationId);
+    assertCurrentHistory(existingMessages.at(-1)?.id, expectedLastMessageId);
     const currentMessageIndex = existingMessages.findIndex(
       (message) => message.id === messageId,
     );

@@ -69,6 +69,7 @@ export async function streamChatExchange({
   auth,
   autoApproveWrites,
   conversationId,
+  expectedLastMessageId,
   messageId,
   signal,
   trigger,
@@ -77,6 +78,7 @@ export async function streamChatExchange({
   auth: AuthenticatedUserContext;
   autoApproveWrites: boolean;
   conversationId: string;
+  expectedLastMessageId?: string;
   messageId?: string;
   signal?: AbortSignal;
   trigger: ChatTurnTrigger;
@@ -99,6 +101,7 @@ export async function streamChatExchange({
     try {
       turn = await resolveChatTurn({
         conversationId,
+        expectedLastMessageId,
         messageId,
         trigger,
         uiMessages,
@@ -108,7 +111,7 @@ export async function streamChatExchange({
     } catch (error) {
       if (error instanceof ChatTurnResolutionError) {
         if (error.status === 409) {
-          return apiError("completed_tool_results", error.message, 409);
+          return apiError(error.code ?? "completed_tool_results", error.message, 409);
         }
         return error.status === 404
           ? notFound(error.message)

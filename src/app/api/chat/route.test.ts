@@ -101,6 +101,7 @@ describe("chat route integration", () => {
           body: JSON.stringify({
             conversationId,
             autoApproveWrites: true,
+            expectedLastMessageId: saved.at(-1)?.id,
             messageId: saved[regenerate ? 1 : 0].id,
             trigger: regenerate ? "regenerate-message" : "submit-message",
             messages: [{ role: "user", id: saved[0].id, parts: [{ type: "text", text: action === "Edit" ? "Change it" : saved[0].content }] }],
@@ -217,7 +218,7 @@ describe("chat route integration", () => {
     const chat = new Chat({ transport: stoppableTransport("stop-flight", { autoApproveWrites: true }), messages: before });
     const sending = kind === "regenerate"
       ? chat.regenerate({ messageId: "stop-answer" })
-      : chat.sendMessage({ ...(kind === "edit" ? { messageId: "stop-user" } : {}), text: "Create pages" });
+      : chat.sendMessage({ ...(kind === "edit" ? { messageId: "stop-user" } : {}), text: "Create pages" }, replacementOptions(chat));
     await entered.promise;
     try {
       await chat.stop();
@@ -274,7 +275,7 @@ describe("chat route integration", () => {
     });
     const chat = new Chat({ transport: stoppableTransport("stop-history"), messages: before });
     const sending = kind === "edit"
-      ? chat.sendMessage({ messageId: "original-user", text: "Changed question" })
+      ? chat.sendMessage({ messageId: "original-user", text: "Changed question" }, replacementOptions(chat))
       : chat.regenerate({ messageId: "original-answer" });
     await entered.promise;
     try {
@@ -512,7 +513,7 @@ describe("chat route integration", () => {
     const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "uncertain", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
     const chat = new Chat({ transport, messages: before });
     if (kind === "regenerate") await chat.regenerate({ messageId: "original-answer" });
-    else if (kind === "edit") await chat.sendMessage({ messageId: "uncertain-user", text: "Create a different page" });
+    else if (kind === "edit") await chat.sendMessage({ messageId: "uncertain-user", text: "Create a different page" }, replacementOptions(chat));
     else await chat.sendMessage({ text: "Create a page" });
     expect(chat.error).toBeUndefined();
     expect(fakeMcp.toolCalls).toHaveLength(1);
@@ -523,7 +524,7 @@ describe("chat route integration", () => {
     for (const action of ["retry", "edit", "regenerate"]) {
       const reloaded = new Chat({ transport, messages: saved });
       if (action === "regenerate") await reloaded.regenerate({ messageId: saved.at(-1)?.id });
-      else await reloaded.sendMessage({ messageId: saved[0].id, parts: action === "retry" ? saved[0].parts : [{ type: "text", text: "Changed request" }] });
+      else await reloaded.sendMessage({ messageId: saved[0].id, parts: action === "retry" ? saved[0].parts : [{ type: "text", text: "Changed request" }] }, replacementOptions(reloaded));
       expect(reloaded.error?.message).toContain("new message");
       expect(await persistedUiMessages("uncertain")).toEqual(saved);
     }
@@ -544,14 +545,14 @@ describe("chat route integration", () => {
     const before = await persistedUiMessages("failed-write");
     const response = await POST(new Request("http://localhost/api/chat", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "failed-write", autoApproveWrites: true, trigger: kind === "regenerate" ? "regenerate-message" : "submit-message", messageId: kind === "new" ? undefined : kind === "regenerate" ? "old-answer" : "write-user", messages: kind === "new" ? [{ id: "write-user", role: "user", parts: [{ type: "text", text: "Create a page" }] }] : kind === "edit" ? [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] : before }),
+      body: JSON.stringify({ conversationId: "failed-write", autoApproveWrites: true, expectedLastMessageId: before.at(-1)?.id, trigger: kind === "regenerate" ? "regenerate-message" : "submit-message", messageId: kind === "new" ? undefined : kind === "regenerate" ? "old-answer" : "write-user", messages: kind === "new" ? [{ id: "write-user", role: "user", parts: [{ type: "text", text: "Create a page" }] }] : kind === "edit" ? [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] : before }),
     }) as never);
     expect(await response.text()).toContain('"type":"error"');
     const saved = await persistedUiMessages("failed-write");
     expect(saved.slice(0, before.length)).toEqual(before);
     expect(saved.at(-1)?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ toolCallId: "completed-write", state: "output-available" })]));
     const reloaded = new Chat({ messages: saved, transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "failed-write", autoApproveWrites: true }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
-    await reloaded.sendMessage({ messageId: "write-user", parts: saved[0].parts });
+    await reloaded.sendMessage({ messageId: "write-user", parts: saved[0].parts }, replacementOptions(reloaded));
     expect(reloaded.error?.message).toContain("new message");
     expect(await persistedUiMessages("failed-write")).toEqual(saved);
     const regenerate = await POST(new Request("http://localhost/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: "failed-write", autoApproveWrites: true, trigger: "regenerate-message", messageId: saved.at(-1)?.id, messages: saved }) }) as never);
@@ -719,7 +720,7 @@ describe("chat route integration", () => {
     const markdown = await exported.text();
     expect(markdown).toContain("WriteTable");
     expect(markdown).toContain(["uncertain", "missing output", "provider failure"].includes(mode) ? "unknown" : "123");
-    await reloaded.sendMessage({ messageId: completed[0].id, parts: completed[0].parts });
+    await reloaded.sendMessage({ messageId: completed[0].id, parts: completed[0].parts }, replacementOptions(reloaded));
     expect(reloaded.error?.message).toContain("new message");
     expect(providerRequests).toHaveLength(1);
     expect(await persistedUiMessages("dynamic")).toEqual(completed);
@@ -732,7 +733,7 @@ describe("chat route integration", () => {
     const chat = new Chat({ transport: new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "readonly" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) }) });
     await chat.sendMessage({ text: "Read the page tree" });
     expect(chat.error).toBeUndefined();
-    if (kind === "edit") await chat.sendMessage({ messageId: chat.messages[0].id, text: "Read it differently" });
+    if (kind === "edit") await chat.sendMessage({ messageId: chat.messages[0].id, text: "Read it differently" }, replacementOptions(chat));
     else await chat.regenerate({ messageId: chat.lastMessage?.id });
     expect(chat.error).toBeUndefined();
     expect((await latestAssistantMessage("readonly"))?.content).toBe("Replacement");
@@ -751,7 +752,7 @@ describe("chat route integration", () => {
     ]);
     const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "partial-replacement" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
     const chat = new Chat({ messages: await persistedUiMessages("partial-replacement"), transport });
-    await chat.sendMessage({ messageId: "partial-user", text: "Edited question" });
+    await chat.sendMessage({ messageId: "partial-user", text: "Edited question" }, replacementOptions(chat));
     expect(chat.error).toBeDefined();
     await vi.waitFor(async () => expect(await persistedUiMessages("partial-replacement")).toHaveLength(3));
     const saved = await persistedUiMessages("partial-replacement");
@@ -830,12 +831,12 @@ describe("chat route integration", () => {
     await db.insert(messages).values({ id: "image-user", conversation_id: "edit-images", role: "user", content: "Original question", tool_calls: JSON.stringify([{ type: "text", text: "Original question" }, originalImage]) });
     const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "edit-images" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
     const chat = new Chat({ transport, messages: await persistedUiMessages("edit-images") });
-    await chat.sendMessage({ messageId: "image-user", parts: [{ type: "text", text: "Revised question" }, originalImage] });
+    await chat.sendMessage({ messageId: "image-user", parts: [{ type: "text", text: "Revised question" }, originalImage] }, replacementOptions(chat));
     expect(chat.error).toBeUndefined();
     const saved = await persistedUiMessages("edit-images");
     expect(saved[0].parts).toEqual([{ type: "text", text: "Revised question" }, originalImage]);
     const reloaded = new Chat({ transport, messages: saved });
-    await reloaded.sendMessage({ messageId: "image-user", parts: [newImage] });
+    await reloaded.sendMessage({ messageId: "image-user", parts: [newImage] }, replacementOptions(reloaded));
     expect(reloaded.error).toBeUndefined();
     expect((await persistedUiMessages("edit-images"))[0].parts).toEqual([newImage]);
   });
@@ -925,7 +926,7 @@ describe("chat route integration", () => {
     };
     await chat.sendMessage({ text: "First question" });
     await expectStoredIds();
-    await chat.sendMessage({ messageId: chat.messages[0].id, text: "Edited question" });
+    await chat.sendMessage({ messageId: chat.messages[0].id, text: "Edited question" }, replacementOptions(chat));
     await expectStoredIds();
     await chat.regenerate({ messageId: chat.lastMessage?.id });
     await expectStoredIds();
@@ -959,7 +960,7 @@ describe("chat route integration", () => {
     for (const trigger of ["regenerate-message", "submit-message"]) {
       const response = await POST(new Request("http://localhost/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: "retained", trigger, messageId: trigger === "regenerate-message" ? "keep-assistant" : "keep-user", messages: trigger === "regenerate-message" ? before : [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] }),
+        body: JSON.stringify({ conversationId: "retained", trigger, expectedLastMessageId: before.at(-1)?.id, messageId: trigger === "regenerate-message" ? "keep-assistant" : "keep-user", messages: trigger === "regenerate-message" ? before : [{ ...before[0], parts: [{ type: "text", text: "Changed question" }] }] }),
       }) as never);
       await response.text();
       expect(await persistedUiMessages("retained")).toEqual(before);
@@ -1036,6 +1037,69 @@ describe("chat route integration", () => {
     expect(await persistedUiMessages("owned")).toEqual([]);
   });
 
+  it("rejects stale edits and retries before any tool or model work, then accepts a reviewed replacement", async () => {
+    const conversationId = "two-tabs";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({
+      chatResponses: ["First answer", "Unseen answer", "Revised answer"].map((text) => createTextResponse({ text })),
+    });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Two tabs" });
+    await (await postChat({ conversationId, text: "First question" })).text();
+    const firstTab = await persistedUiMessages(conversationId);
+    await (await postChat({ conversationId, text: "Unseen question" })).text();
+    const secondTab = await persistedUiMessages(conversationId);
+    expect(secondTab).toHaveLength(4);
+    resetMcpCachesForTests();
+    const requests = fakeMcp.requests.length;
+    const edit = { ...firstTab[0], parts: [{ type: "text" as const, text: "Revised question" }] };
+    const replace = (message: UIMessage, expectedLastMessageId?: string) =>
+      postChatMessages({ conversationId, messageId: message.id, expectedLastMessageId, messages: [message] });
+
+    for (const message of [edit, firstTab[0]]) {
+      const stale = await replace(message, firstTab.at(-1)?.id);
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ error: { code: "conversation_changed" } });
+      expect(await persistedUiMessages(conversationId)).toEqual(secondTab);
+    }
+    expect(fakeMcp.requests).toHaveLength(requests);
+    expect(fakeModel.chatRequests).toHaveLength(2);
+
+    const reviewed = await replace(edit, secondTab.at(-1)?.id);
+    expect(reviewed.status).toBe(200);
+    await reviewed.text();
+    expect(await persistedUiMessages(conversationId)).toMatchObject([
+      edit,
+      { role: "assistant", parts: expect.arrayContaining([expect.objectContaining({ text: "Revised answer" })]) },
+    ]);
+  });
+
+  it("never infers the editor's last seen message from the server's current history", async () => {
+    const conversationId = "missing-precondition";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "History" });
+    await db.insert(messages).values([
+      { id: "question", conversation_id: conversationId, role: "user", content: "Question", created_at: 1 },
+      { id: "answer", conversation_id: conversationId, role: "assistant", content: "Answer", created_at: 2 },
+    ]);
+    const saved = await persistedUiMessages(conversationId);
+    for (const request of [
+      { trigger: "submit-message", messageId: "question" },
+      { trigger: "regenerate-message" },
+      { trigger: "regenerate-message", messageId: "stale-answer" },
+    ]) {
+      const response = await POST(new NextRequest("http://localhost/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ conversationId, ...request, messages: [saved[0]] }),
+      }));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: "conversation_changed" } });
+    }
+    expect(await persistedUiMessages(conversationId)).toEqual(saved);
+    expect(fakeMcp.requests).toEqual([]);
+    expect(fakeModel.chatRequests).toEqual([]);
+  });
+
   it("retries the initial SDK message after missing provider configuration is fixed", async () => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Retry succeeded" })] });
@@ -1048,7 +1112,7 @@ describe("chat route integration", () => {
     const [storedUser] = await persistedUiMessages("sdk-retry");
     expect(storedUser.id).toBe(chat.messages[0].id);
     await db.update(userSettings).set({ model_id: "fake-typo3-model", lmstudio_model_id: "fake-typo3-model", lmstudio_base_url: fakeModel.url }).where(eq(userSettings.user_id, LOCAL_USER_ID));
-    await chat.sendMessage({ parts: chat.messages[0].parts, messageId: chat.messages[0].id });
+    await chat.sendMessage({ parts: chat.messages[0].parts, messageId: chat.messages[0].id }, replacementOptions(chat));
     expect(chat.error).toBeUndefined();
     expect(chat.messages.map((message) => message.id)).toEqual((await persistedUiMessages("sdk-retry")).map((message) => message.id));
     expect(chat.messages).toHaveLength(2);
@@ -1938,12 +2002,18 @@ async function persistedUiMessages(
   }));
 }
 
+function replacementOptions(chat: Chat<UIMessage>) {
+  return { body: { expectedLastMessageId: chat.lastMessage?.id } };
+}
+
 async function postChatMessages({
   conversationId,
+  expectedLastMessageId,
   messageId,
   messages: uiMessages,
 }: {
   conversationId: string;
+  expectedLastMessageId?: string;
   messageId?: string;
   messages: UIMessage[];
 }) {
@@ -1953,6 +2023,7 @@ async function postChatMessages({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         conversationId,
+        expectedLastMessageId,
         messageId,
         messages: uiMessages,
       }),
