@@ -118,6 +118,10 @@ export function createClientQueryStore() {
 
     return () => {
       entry.listeners.delete(listener);
+      if (!entry.listeners.size && entries.get(serializedKey) === entry) {
+        entry.refreshRequested = false;
+        entries.delete(serializedKey);
+      }
     };
   }
 
@@ -182,7 +186,7 @@ export function createClientQueryStore() {
     const requests: Array<Promise<unknown>> = [];
 
     entries.forEach((entry, serializedKey) => {
-      if (!entry.fetcher || !matcher(serializedKey)) {
+      if (!entry.listeners.size || !entry.fetcher || !matcher(serializedKey)) {
         return;
       }
 
@@ -205,6 +209,11 @@ export function createClientQueryStore() {
 
       const nextData = updater(entry.data as T | undefined);
       if (nextData === undefined) {
+        // A mutation can land before the first result is available to update.
+        if (entry.isLoading && entry.listeners.size) {
+          entry.generation += 1;
+          entry.refreshRequested = true;
+        }
         return;
       }
 

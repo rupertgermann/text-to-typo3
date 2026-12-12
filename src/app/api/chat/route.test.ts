@@ -1804,6 +1804,38 @@ describe("chat route integration", () => {
     expect(fakeModel.chatRequests).toHaveLength(0);
   }, 10_000);
 
+  it.each([
+    { outcome: "validation failure", choice: "required" },
+    { outcome: "lost response", choice: "none" },
+  ])("selects tools after an approved write with a $outcome", async ({ outcome, choice }) => {
+    const conversationId = "approved-write-error";
+    const lostResponse = outcome === "lost response";
+    fakeMcp = await startFakeMcpServer({
+      truncateToolResponses: lostResponse,
+      toolResults: { WriteTable: { isError: true, content: [{ type: "text", text: "Missing title" }] } },
+    });
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({ toolCallId: "initial", toolName: "WriteTable", argumentsJson: '{"table":"pages"}' }),
+      lostResponse
+        ? createTextResponse({ text: "Check the workspace before continuing." })
+        : createToolCallResponse({ toolCallId: "corrected", toolName: "WriteTable", argumentsJson: '{"table":"pages","data":{"title":"New"}}' }),
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages" });
+    const chat = new Chat({ transport: stoppableTransport(conversationId) });
+    await chat.sendMessage({ text: "Create a page" });
+    const pending = chat.lastMessage?.parts.find(isToolUIPart);
+    if (pending?.state !== "approval-requested") throw new Error("Expected write approval");
+    await chat.addToolApprovalResponse({ id: pending.approval.id, approved: true });
+    await chat.sendMessage();
+
+    expect(chat.error).toBeUndefined();
+    expect(fakeMcp.toolCalls).toHaveLength(1);
+    expect(fakeModel.chatRequests[1]).toMatchObject({ tool_choice: choice });
+    expect(chat.lastMessage?.parts).toContainEqual(expect.objectContaining(lostResponse
+      ? { toolCallId: "initial", output: expect.objectContaining({ _meta: expect.objectContaining({ outcome: "unknown" }) }) }
+      : { toolCallId: "corrected", state: "approval-requested" }));
+  });
+
   it("pauses write tools until the user approves them", async () => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({
@@ -1887,6 +1919,8 @@ describe("chat route integration", () => {
     expect(approvalResponse.status).toBe(200);
     await approvalResponse.text();
 
+    expect(fakeModel.chatRequests[0]).toMatchObject({ tool_choice: "required" });
+    expect(fakeModel.chatRequests[1]).toMatchObject({ tool_choice: "auto" });
     expect(fakeMcp.toolCalls).toEqual([
       {
         name: "WriteTable",
@@ -1992,6 +2026,7 @@ describe("chat route integration", () => {
     expect(rejectionResponse.status).toBe(200);
     await rejectionResponse.text();
 
+    expect(fakeModel.chatRequests[1]).toMatchObject({ tool_choice: "auto" });
     expect(fakeMcp.toolCalls).toEqual([]);
     expect(
       (await latestAssistantMessage("conversation-write-reject"))?.content,

@@ -83,7 +83,7 @@ export default async function ConversationPage({
               </Button>
             </a>
             <form action="/api/auth/logout">
-              <Button variant="outline" size="sm" className="h-9">
+              <Button type="submit" variant="outline" size="sm" className="h-9">
                 Logout
               </Button>
             </form>
