@@ -49,7 +49,8 @@ The project is released under the MIT license.
 
 ### App runtime
 
-- Node.js 20+
+- Node.js 24+ (`nvm use` reads `.nvmrc`)
+- pnpm 10 (pinned via `packageManager`; npm cannot install into this pnpm `node_modules`)
 - pnpm
 
 ### TYPO3 scaffold workflow
