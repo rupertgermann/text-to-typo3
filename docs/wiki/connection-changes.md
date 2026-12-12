@@ -18,6 +18,8 @@ An explicit MCP URL could send changes to a different site from the one shown to
 
 For [#104](https://github.com/rupertgermann/text-to-typo3/issues/104), `rupertgermann/text-to-typo3@83fe7f1` made the proxy, login, logout and protected API routes share one check for a configured credential. A nonblank bearer token or a valid HTTP(S) endpoint with one nonblank `token` query parameter enabled local token mode. A fragment or nested URL containing `token=` could no longer bypass sign-in.
 
+For [#114](https://github.com/rupertgermann/text-to-typo3/issues/114), `rupertgermann/text-to-typo3@ec58021` set the conversation header’s Logout button to submit its form explicitly. The shared button’s default left the form idle.
+
 ## 2026-12-12 · Scaffold recovery
 
 For [#115](https://github.com/rupertgermann/text-to-typo3/issues/115), `rupertgermann/text-to-typo3@4b604df` saved credentials and the next step before each provisioning command. After a failure, a rerun reused the credentials and retried that step, so partial changes still warranted inspection. After completion, `--force` refreshed the generated files from saved state without repeating provisioning or hooks.

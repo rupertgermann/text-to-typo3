@@ -2,9 +2,10 @@
 
 ## Application
 
-- [TYPO3 writes](typo3-writes.md) covers consent across tabs and recovery after an interrupted write.
-- [Connection changes](connection-changes.md) covers model routing, saved keys, token sign-in and scaffold conflicts.
+- [TYPO3 writes](typo3-writes.md) covers consent, pending approvals, uncertain outcomes and upload receipts.
+- [Chat history](chat-history.md) covers stale edits, search refreshes and small context windows.
+- [Connection changes](connection-changes.md) covers model routing, saved keys, sign-in, logout and scaffold conflicts.
 
 ## Verification
 
-- [Audit checks](audit-checks.md) records the CI version conflict and how the team isolated the first checks for [PR #119](https://github.com/rupertgermann/text-to-typo3/pull/119).
+- [Audit checks](audit-checks.md) records the CI version conflict, catalog timeout race and isolated SQLite checks for [PR #119](https://github.com/rupertgermann/text-to-typo3/pull/119).
