@@ -2,16 +2,13 @@ import { NextResponse } from "next/server";
 import { randomBytes, createHash } from "node:crypto";
 import { cookies } from "next/headers";
 import { apiError, withApiRoute } from "@/lib/api-route";
-import { getEnv } from "@/lib/env";
+import { getEnv, isTokenAuthMode } from "@/lib/env";
 import { getOAuthEndpoint } from "@/lib/oauth";
 
 export const GET = withApiRoute(async () => {
   const env = getEnv();
 
-  if (
-    env.TYPO3_MCP_ACCESS_TOKEN ||
-    (env.TYPO3_MCP_URL && env.TYPO3_MCP_URL.includes("token="))
-  ) {
+  if (isTokenAuthMode(env)) {
     return NextResponse.redirect(new URL("/", env.APP_URL));
   }
 
