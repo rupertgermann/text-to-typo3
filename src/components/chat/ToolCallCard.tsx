@@ -5,8 +5,8 @@ import { Check, ChevronDown, ChevronRight, ExternalLink, X } from "lucide-react"
 import { Button } from "@/components/ui/button";
 import { getMcpOutputMeta, getUnknownWriteMessage, hasUnknownWriteOutcome } from "@/lib/mcp-outcome";
 import { cn } from "@/lib/utils";
-import { FileUploadHandoff } from "./FileUploadHandoff";
-import { getTypo3Upload, type Typo3UploadControls } from "./typo3-file-upload";
+import { FileUploadHandoff, UploadedFile } from "./FileUploadHandoff";
+import { getTypo3Upload, parseReceipt, type Typo3UploadControls } from "./typo3-file-upload";
 import {
   buildWorkspaceModuleUrl,
   collectPublicUrlAssets,
@@ -124,6 +124,9 @@ export function ToolCallCard({
   const upload = part.state === "output-available" && getToolChangeTarget(part) === "storage"
     ? getTypo3Upload(part.output)
     : null;
+  const uploadStatus = upload && uploadControls?.statuses.get(upload.id);
+  const receipt = uploadStatus?.kind === "complete" ? uploadStatus.receipt
+    : isStorageWrite && getMcpOutputMeta(part.output)?.outcome === "uploaded" ? parseReceipt(part.output) : null;
   const recordLinks = useMemo(() => getRecordLinks(part.output), [part.output]);
   const liveLinkCount = recordLinks.filter((link) => link.kind === "live").length;
   const previewLinkCount = recordLinks.length - liveLinkCount;
@@ -142,7 +145,7 @@ export function ToolCallCard({
       "border-red-200 bg-red-50/80 text-red-950 dark:border-red-400/40 dark:bg-red-950/35 dark:text-red-100",
   }[operation];
 
-  const output = useMemo(() => stripToolOutputMeta(part.output), [part.output]);
+  const output = useMemo(() => receipt ?? stripToolOutputMeta(part.output), [part.output, receipt]);
   const publicUrlAssets = useMemo(
     () => collectPublicUrlAssets(output, typo3BaseUrl),
     [output, typo3BaseUrl],
@@ -230,11 +233,13 @@ export function ToolCallCard({
         </div>
       ) : null}
 
-      {upload && uploadControls ? (
+      {receipt ? (
+        <UploadedFile receipt={receipt} onUseFile={uploadControls?.onUseFile} />
+      ) : upload && uploadControls ? (
         <FileUploadHandoff key={upload.id} upload={upload} controls={uploadControls} />
       ) : null}
 
-      {isStorageWrite ? (
+      {isStorageWrite && !receipt ? (
         <div className="space-y-2 border-t border-current/10 bg-background/45 px-3 py-2 text-xs">
           <p className="font-medium">Applied in TYPO3 file storage.</p>
           {publicUrlAssets.length > 0 ? <PublicUrlList assets={publicUrlAssets} /> : null}
@@ -285,7 +290,7 @@ export function ToolCallCard({
           {output !== undefined ? (
             <div className="min-w-0 space-y-1">
               <div className="font-medium opacity-80">Output</div>
-              {!isStorageWrite && publicUrlAssets.length > 0 ? (
+              {!isStorageWrite && !receipt && publicUrlAssets.length > 0 ? (
                 <PublicUrlList assets={publicUrlAssets} />
               ) : null}
               <JsonBlock value={output} />

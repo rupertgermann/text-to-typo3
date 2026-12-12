@@ -9,6 +9,7 @@ export const POST = withAuth(async (request: NextRequest, auth) => {
     autoApproveWrites?: unknown;
     messages?: unknown;
     conversationId?: unknown;
+    expectedLastMessageId?: unknown;
     messageId?: unknown;
     trigger?: unknown;
   };
@@ -38,6 +39,7 @@ export const POST = withAuth(async (request: NextRequest, auth) => {
     auth,
     autoApproveWrites: body.autoApproveWrites === true,
     conversationId,
+    expectedLastMessageId: typeof body.expectedLastMessageId === "string" ? body.expectedLastMessageId : undefined,
     messageId,
     signal: request.signal,
     trigger,

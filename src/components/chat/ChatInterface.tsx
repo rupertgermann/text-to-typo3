@@ -53,7 +53,6 @@ import { derivePendingApprovals } from "@/lib/pending-approvals";
 import { deriveQueuedWorkspaceChanges } from "./tool-rendering";
 import {
   putTypo3File,
-  saveTypo3UploadReceipt,
   type Typo3Upload,
   type Typo3UploadControls,
   type UploadStatus,
@@ -188,6 +187,7 @@ export function ChatInterface({
     onError: (error) => {
       const draft = submittedDraftRef.current;
       if (draft && shouldRestoreDraft(error)) {
+        if (isHistoryConflict(error)) shouldStickToBottomRef.current = true;
         setMessages(draft.messages);
         setInput(draft.input);
         setAttachments(draft.attachments);
@@ -218,6 +218,10 @@ export function ChatInterface({
   // The SDK keeps the original transport, so pass the displayed choice with each turn.
   const turnOptions = useMemo(() => ({ body: { autoApproveWrites } }), [autoApproveWrites]);
   const lastTranscriptMessage = messages[messages.length - 1];
+  // The SDK drops later messages before the transport sees an edit or retry.
+  const replacementOptions = {
+    body: { ...turnOptions.body, expectedLastMessageId: lastTranscriptMessage?.id },
+  };
   const pendingApprovals = useMemo(
     () => derivePendingApprovals(messages),
     [messages],
@@ -238,7 +242,6 @@ export function ChatInterface({
     setUploadStatuses((current) => new Map(current).set(upload.id, { kind: "uploading" }));
     try {
       const status = await putTypo3File({ conversationId, upload, file });
-      if (status.kind === "complete") saveTypo3UploadReceipt(conversationId, upload.id, status.receipt);
       setUploadStatuses((current) => new Map(current).set(upload.id, status));
     } finally {
       activeUploads.current.delete(upload.id);
@@ -257,11 +260,10 @@ export function ChatInterface({
   }, [editingMessageId, isLoading]);
 
   const uploadControls = useMemo<Typo3UploadControls>(() => ({
-    conversationId,
     statuses: uploadStatuses,
     onUpload: (upload, file) => void uploadFile(upload, file),
     onUseFile: isBusy || editingMessageId ? undefined : useUploadedFile,
-  }), [conversationId, editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
+  }), [editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
 
   const handleTranscriptScroll = useCallback(() => {
     const viewport = transcriptViewportRef.current;
@@ -339,7 +341,7 @@ export function ChatInterface({
         await sendMessage({
           parts: [...(text ? [{ type: "text" as const, text }] : []), ...files],
           messageId: currentEditingMessageId,
-        }, turnOptions);
+        }, replacementOptions);
         return;
       }
 
@@ -387,7 +389,31 @@ export function ChatInterface({
     await sendMessage({
       parts: lastUserMessage.parts,
       messageId: lastUserMessage.id,
-    }, turnOptions);
+    }, replacementOptions);
+  };
+
+  const refreshConversation = async () => {
+    if (submissionPending.current || isLoading) return;
+    submissionPending.current = true;
+    setPreparing(true);
+    setComposerError(null);
+    try {
+      const response = await fetch(`/api/conversations/${conversationId}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, "Failed to refresh conversation"));
+      const saved = await response.json() as { messages: Message[] };
+      const latest = toUIMessages(saved.messages);
+      setMessages(latest);
+      if (editingMessageId && !latest.some((message) => message.id === editingMessageId)) {
+        setEditingMessageId(null);
+        setComposerError("The message you were editing is gone. You can send your draft as a new message.");
+      }
+      clearError();
+    } catch (error) {
+      setComposerError(error instanceof Error ? error.message : "Failed to refresh conversation");
+    } finally {
+      submissionPending.current = false;
+      setPreparing(false);
+    }
   };
 
   const regenerateMessage = async (messageId: string) => {
@@ -631,7 +657,18 @@ export function ChatInterface({
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="space-y-2">
                       <p>{getChatErrorDisplayMessage(error)}</p>
-                      {!shouldRestoreDraft(error) ? (
+                      {isHistoryConflict(error) ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void refreshConversation()}
+                          disabled={isBusy}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Refresh conversation
+                        </Button>
+                      ) : !shouldRestoreDraft(error) ? (
                         <Button
                           type="button"
                           variant="destructive"
@@ -867,6 +904,9 @@ export function ChatInterface({
 }
 
 function getChatErrorDisplayMessage(error: Error): string {
+  if (isHistoryConflict(error)) {
+    return "This conversation has changed. Refresh to review the latest messages. Your draft will stay in the composer.";
+  }
   const unknownStorageWrite = getUnknownWriteMessage("storage");
   if (error.message.includes(unknownStorageWrite)) return unknownStorageWrite;
   if (error.message.includes(UNKNOWN_WRITE_MESSAGE)) return UNKNOWN_WRITE_MESSAGE;
@@ -883,8 +923,13 @@ function getChatErrorDisplayMessage(error: Error): string {
   return "Model provider error. Try again or test the provider connection in Settings.";
 }
 
+function isHistoryConflict(error: Error): boolean {
+  return error.message.includes('"conversation_changed"');
+}
+
 function shouldRestoreDraft(error: Error): boolean {
-  return error.message.includes(MISSING_LM_STUDIO_URL) ||
+  return isHistoryConflict(error) ||
+    error.message.includes(MISSING_LM_STUDIO_URL) ||
     error.message.includes('"completed_tool_results"') ||
     error.message.includes('"conversation_busy"');
 }
