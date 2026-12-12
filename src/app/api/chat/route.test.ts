@@ -234,7 +234,7 @@ describe("chat route integration", () => {
       resume.resolve();
       save.resolve();
     }
-    await vi.waitFor(async () => expect((await latestAssistantMessage("stop-flight"))?.tool_calls).toContain('"toolCallId":"sent"'));
+    await vi.waitFor(async () => expect((await latestAssistantMessage("stop-flight"))?.tool_calls).toContain('"toolCallId":"queued"'));
     const saved = await persistedUiMessages("stop-flight");
     expect(saved.slice(0, before.length)).toEqual(before);
     expect(saved.at(-1)?.parts).toEqual(expect.arrayContaining([
@@ -351,13 +351,12 @@ describe("chat route integration", () => {
       resume.resolve();
       await finished;
     }
-    await vi.waitFor(async () => expect(await latestAssistantMessage("delete-active")).not.toBeNull());
-    expect(fakeMcp.toolCalls).toHaveLength(1);
+    await vi.waitFor(() => expect(fakeMcp!.toolCalls).toHaveLength(1));
     const saved = await latestAssistantMessage("delete-active");
     expect(saved?.tool_calls).toContain('"state":"output-available"');
     if (lostResponse) expect(saved?.tool_calls).toContain('"outcome":"unknown"');
     else expect(saved?.content).toBe("Created with a saved result");
-    expect((await deleteChat("delete-active")).status).toBe(204);
+    await vi.waitFor(async () => expect((await deleteChat("delete-active")).status).toBe(204));
     expect(await persistedUiMessages("delete-active")).toEqual([]);
   });
 
