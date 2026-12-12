@@ -67,6 +67,7 @@ Use Web Search when a request depends on current public information, external fa
 
 export async function streamChatExchange({
   auth,
+  autoApproveWrites,
   conversationId,
   messageId,
   signal,
@@ -74,6 +75,7 @@ export async function streamChatExchange({
   uiMessages,
 }: {
   auth: AuthenticatedUserContext;
+  autoApproveWrites: boolean;
   conversationId: string;
   messageId?: string;
   signal?: AbortSignal;
@@ -163,7 +165,7 @@ export async function streamChatExchange({
     }
 
     const maxSteps = getAgentLoopMaxSteps();
-    const requireWriteApproval = !Boolean(turn.conversation.auto_approve_writes);
+    const requireWriteApproval = !autoApproveWrites || turn.conversation.auto_approve_writes !== 1;
 
     const uploadScope = { userId, conversationId };
     const execution = createMcpExecution(signal, uploadScope, (receipt) => checkpoint.record(receipt));
