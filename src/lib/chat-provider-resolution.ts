@@ -15,7 +15,7 @@ import type {
 } from "@/lib/user-settings";
 
 export class ChatProviderResolutionError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly code?: "missing_lm_studio_url") {
     super(message);
     this.name = "ChatProviderResolutionError";
   }
@@ -110,7 +110,7 @@ export function resolveChatProvider({
   const useCustomProvider = Boolean(selectedCustomProvider);
   const useLmStudio = isLmStudioSelected(configuredModelId, settings.lmstudioModelId);
   if (useLmStudio && !settings.lmstudioBaseUrl?.trim()) {
-    throw new ChatProviderResolutionError(MISSING_LM_STUDIO_URL);
+    throw new ChatProviderResolutionError(MISSING_LM_STUDIO_URL, "missing_lm_studio_url");
   }
   const modelId = selectedCustomProvider?.remoteModelId ?? configuredModelId;
   const openAiApiKey =

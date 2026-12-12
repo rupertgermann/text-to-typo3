@@ -119,6 +119,52 @@ describe("chat route integration", () => {
     }
   });
 
+  it.each(["provider failure", "success"])("pairs an edited request with its write before dispatch and after %s", async (outcome) => {
+    const conversationId = "write-from-edit";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({ toolCallId: "create", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages" }) }),
+      outcome === "success" ? createTextResponse({ text: "Created" })
+        : { chunks: [{ error: { message: "Reply lost", type: "server_error", code: "server_error" } }] },
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", autoApproveWrites: true });
+    await db.insert(messages).values([
+      { id: "original", conversation_id: conversationId, role: "user", content: "Inspect page", created_at: 1 },
+      { id: "answer", conversation_id: conversationId, role: "assistant", content: "Inspected", created_at: 2 },
+      { id: "other", conversation_id: conversationId, role: "user", content: "List files", created_at: 3 },
+      { id: "later", conversation_id: conversationId, role: "assistant", content: "No files", created_at: 4 },
+    ]);
+    const before = await persistedUiMessages(conversationId);
+    const realFetch = globalThis.fetch;
+    let checkpoint: UIMessage[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith(fakeMcp!.url) && String(init?.body).includes('"tools/call"')) {
+        checkpoint = await persistedUiMessages(conversationId);
+      }
+      return realFetch(input, init);
+    });
+    const chat = new Chat({ messages: before, transport: stoppableTransport(conversationId, { autoApproveWrites: true }) });
+    const parts: UIMessage["parts"] = [{ type: "text", text: "Create a page instead" }];
+    await chat.sendMessage({ messageId: "original", parts }, replacementOptions(chat));
+
+    expect(checkpoint.slice(0, before.length)).toEqual(before);
+    expect(checkpoint.at(-2)).toMatchObject({ role: "user", parts });
+    expect(checkpoint.at(-1)?.parts).toMatchObject([{ toolCallId: "create", output: { _meta: { outcome: "unknown" } } }]);
+    await vi.waitFor(async () => {
+      const saved = await persistedUiMessages(conversationId);
+      if (outcome === "success") {
+        expect(saved.map((message) => message.id)).toEqual(["original", checkpoint.at(-1)?.id]);
+        expect(saved[0].parts).toEqual(parts);
+      } else {
+        expect(saved.slice(0, -1)).toEqual(checkpoint.slice(0, -1));
+      }
+      expect(saved.at(-1)?.parts).toContainEqual(expect.objectContaining({
+        toolCallId: "create", output: expect.objectContaining({ uid: 123 }),
+      }));
+    });
+    expect(fakeMcp.toolCalls).toHaveLength(1);
+  });
+
   it.each(["INSERT", "UPDATE"])("stops the queue if SQLite rejects the first write checkpoint on %s", async (operation) => {
     const conversationId = "failed-checkpoint";
     fakeMcp = await startFakeMcpServer();
@@ -265,6 +311,7 @@ describe("chat route integration", () => {
     await vi.waitFor(async () => expect((await latestAssistantMessage("stop-flight"))?.tool_calls).toContain('"toolCallId":"queued"'));
     const saved = await persistedUiMessages("stop-flight");
     expect(saved.slice(0, before.length)).toEqual(before);
+    if (kind === "edit") expect(saved.at(-2)).toMatchObject({ role: "user", parts: [{ text: "Create pages" }] });
     expect(saved.at(-1)?.parts).toEqual(expect.arrayContaining([
       expect.objectContaining({ toolCallId: "sent", state: "output-available", output: expect.objectContaining(kind === "regenerate" ? { _meta: { operation: "write", outcome: "unknown", changeTarget: "workspace" } } : { uid: 123 }) }),
       expect.objectContaining({ toolCallId: "queued", state: "output-available", output: expect.objectContaining({ _meta: { operation: "write", outcome: "blocked", changeTarget: "workspace" } }) }),
@@ -479,10 +526,14 @@ describe("chat route integration", () => {
     expect(chat.lastMessage?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ type: "text", text: "Recovered" })]));
   });
 
-  it.each(["truncated HTTPS response", "empty result"])("protects the first write and blocks its queued write after receiving an invalid reply (%s)", async (failure) => {
-    fakeMcp = await startFakeMcpServer(failure === "empty result"
-      ? { toolResults: { WriteTable: {} } }
-      : { https: true, truncateToolResponses: true });
+  it.each([
+    { failure: "truncated HTTPS response", options: { https: true, truncateToolResponses: true } },
+    { failure: "empty result", options: { toolResults: { WriteTable: {} } } },
+    { failure: "partial write", options: { toolResults: { WriteTable: {
+      isError: true, content: [{ type: "text", text: "Parent record created but error creating child records: Missing title" }],
+    } } } },
+  ])("protects the first write and blocks its queued write after receiving an invalid reply ($failure)", async ({ options }) => {
+    fakeMcp = await startFakeMcpServer(options);
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
       { chunks: [
         { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["sent", "queued"].map((id, index) => ({
@@ -620,6 +671,7 @@ describe("chat route integration", () => {
 
   it("blocks chat for an incomplete saved LM Studio selection even with an OpenAI key", async () => {
     fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Continued" })] });
     const conversationId = "incomplete-local";
     await seedTokenModeConversation({
       conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: "", title: "Local only",
@@ -634,7 +686,8 @@ describe("chat route integration", () => {
     const realFetch = globalThis.fetch;
     const outbound = vi.fn(async () => new Response(null, { status: 400 }));
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
-      String(input).startsWith(fakeMcp!.url) ? realFetch(input, init) : outbound(),
+      String(input).startsWith(fakeMcp!.url) || String(input).startsWith(fakeModel!.url)
+        ? realFetch(input, init) : outbound(),
     );
 
     const response = await postChat({ conversationId, text: "Continue the draft" });
@@ -642,7 +695,20 @@ describe("chat route integration", () => {
 
     expect(outbound).not.toHaveBeenCalled();
     expect(response.status).toBe(400);
-    expect(JSON.parse(body).error.message).toMatch(/LM Studio.*URL.*another provider/i);
+    expect(await persistedUiMessages(conversationId)).toHaveLength(1);
+    expect(JSON.parse(body).error).toMatchObject({
+      code: "missing_lm_studio_url", message: expect.stringMatching(/LM Studio.*URL.*another provider/i),
+    });
+
+    await db.update(userSettings).set({ lmstudio_base_url: fakeModel.url });
+    const resubmitted = await postChat({ conversationId, text: "Continue the draft" });
+    await resubmitted.text();
+    expect((await persistedUiMessages(conversationId)).map((row) => row.parts)).toMatchObject([
+      [{ text: "Synthetic local draft" }],
+      [{ text: "Continue the draft" }],
+      expect.arrayContaining([expect.objectContaining({ text: "Continued" })]),
+    ]);
+    expect(outbound).not.toHaveBeenCalled();
   });
 
   it.each(["WriteTable", "UploadFile"])("retires a saved hosted %s approval and accepts a fresh turn", async (name) => {
