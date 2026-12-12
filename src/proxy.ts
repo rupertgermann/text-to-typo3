@@ -2,18 +2,14 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { getIronSession } from "iron-session";
 import { getSessionPassword, type SessionData } from "@/lib/session";
-import { getEnv } from "@/lib/env";
+import { isTokenAuthMode } from "@/lib/env";
 
 const PUBLIC_PATHS = ["/api/auth"];
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const env = getEnv();
 
-  if (
-    env.TYPO3_MCP_ACCESS_TOKEN ||
-    (env.TYPO3_MCP_URL && env.TYPO3_MCP_URL.includes("token="))
-  ) {
+  if (isTokenAuthMode()) {
     return NextResponse.next();
   }
 

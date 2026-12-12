@@ -39,6 +39,7 @@ import {
   extractMessageText,
 } from "@/lib/chat-message-parts";
 import { readApiErrorMessage } from "@/lib/api-client";
+import { MISSING_LM_STUDIO_URL } from "@/lib/models";
 import { revalidateClientQueries, serializeClientQueryKey } from "@/lib/client-query";
 import {
   starterPrompts,
@@ -186,7 +187,7 @@ export function ChatInterface({
     sendAutomaticallyWhen: shouldContinueAfterApproval,
     onError: (error) => {
       const draft = submittedDraftRef.current;
-      if (draft && isTurnConflict(error)) {
+      if (draft && shouldRestoreDraft(error)) {
         setMessages(draft.messages);
         setInput(draft.input);
         setAttachments(draft.attachments);
@@ -630,7 +631,7 @@ export function ChatInterface({
                     <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="space-y-2">
                       <p>{getChatErrorDisplayMessage(error)}</p>
-                      {!isTurnConflict(error) ? (
+                      {!shouldRestoreDraft(error) ? (
                         <Button
                           type="button"
                           variant="destructive"
@@ -869,7 +870,8 @@ function getChatErrorDisplayMessage(error: Error): string {
   const unknownStorageWrite = getUnknownWriteMessage("storage");
   if (error.message.includes(unknownStorageWrite)) return unknownStorageWrite;
   if (error.message.includes(UNKNOWN_WRITE_MESSAGE)) return UNKNOWN_WRITE_MESSAGE;
-  if (isTurnConflict(error)) {
+  if (error.message.includes(MISSING_LM_STUDIO_URL)) return MISSING_LM_STUDIO_URL;
+  if (shouldRestoreDraft(error)) {
     return error.message.includes('"completed_tool_results"')
       ? "Completed TYPO3 changes are saved. Continue with a new message."
       : "This conversation is generating a response. Your draft is retained; send it after generation finishes.";
@@ -881,7 +883,8 @@ function getChatErrorDisplayMessage(error: Error): string {
   return "Model provider error. Try again or test the provider connection in Settings.";
 }
 
-function isTurnConflict(error: Error): boolean {
-  return error.message.includes('"completed_tool_results"') ||
+function shouldRestoreDraft(error: Error): boolean {
+  return error.message.includes(MISSING_LM_STUDIO_URL) ||
+    error.message.includes('"completed_tool_results"') ||
     error.message.includes('"conversation_busy"');
 }

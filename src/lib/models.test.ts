@@ -51,6 +51,18 @@ describe("selected model summary", () => {
     });
   });
 
+  it("keeps a saved local selection labeled LM Studio when its URL is missing", () => {
+    expect(getSelectedModelSummary({
+      modelId: "gpt-6.2-sol", lmstudioModelId: "gpt-6.2-sol", lmstudioBaseUrl: null,
+    }).providerName).toBe("LM Studio");
+  });
+
+  it("labels hosted models even when the saved ID is no longer in the curated list", () => {
+    expect(getSelectedModelSummary({ modelId: "older-openai-id" })).toMatchObject({
+      id: "older-openai-id", providerName: "OpenAI",
+    });
+  });
+
   it("labels selected custom provider models without loading provider catalogs", () => {
     expect(
       getSelectedModelSummary({

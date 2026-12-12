@@ -584,6 +584,33 @@ describe("chat route integration", () => {
     expect((await latestAssistantMessage("partial"))?.content).toBe("Partial answer");
   });
 
+  it("blocks chat for an incomplete saved LM Studio selection even with an OpenAI key", async () => {
+    fakeMcp = await startFakeMcpServer();
+    const conversationId = "incomplete-local";
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: "", title: "Local only",
+    });
+    await db.update(userSettings).set({
+      model_id: "gpt-6.2-sol", lmstudio_model_id: "gpt-6.2-sol", lmstudio_base_url: null,
+    });
+    await db.insert(messages).values({
+      conversation_id: conversationId, role: "user", content: "Synthetic local draft",
+    });
+    vi.stubEnv("OPENAI_API_KEY", "synthetic");
+    const realFetch = globalThis.fetch;
+    const outbound = vi.fn(async () => new Response(null, { status: 400 }));
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).startsWith(fakeMcp!.url) ? realFetch(input, init) : outbound(),
+    );
+
+    const response = await postChat({ conversationId, text: "Continue the draft" });
+    const body = await response.text();
+
+    expect(outbound).not.toHaveBeenCalled();
+    expect(response.status).toBe(400);
+    expect(JSON.parse(body).error.message).toMatch(/LM Studio.*URL.*another provider/i);
+  });
+
   it.each(["WriteTable", "UploadFile"])("retires a saved hosted %s approval and accepts a fresh turn", async (name) => {
     fakeMcp = await startFakeMcpServer(name === "WriteTable" ? {
       tools: [{ name: "UploadFile", description: "Upload to storage.", inputSchema: { type: "object" } }],

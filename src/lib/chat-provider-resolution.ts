@@ -4,6 +4,9 @@ import { getEnv } from "@/lib/env";
 import {
   DEFAULT_CHAT_MODEL_ID,
   getModelContextWindowHint,
+  isLmStudioSelected,
+  MISSING_LM_STUDIO_URL,
+  parseCustomModelId,
   type ModelProvider,
 } from "@/lib/models";
 import type {
@@ -26,20 +29,6 @@ export interface ChatProviderResolution {
   modelId: string;
   provider: ReturnType<typeof createOpenAI>;
   providerKind: ModelProvider;
-}
-
-export function parseCustomModelId(
-  modelId: string,
-): { providerId: string; remoteModelId: string } | null {
-  const match = /^custom:([^:]+):(.+)$/.exec(modelId);
-  if (!match) {
-    return null;
-  }
-
-  return {
-    providerId: match[1],
-    remoteModelId: match[2],
-  };
 }
 
 export function resolveCustomProviderSelection(
@@ -76,10 +65,10 @@ export function resolveChatProvider({
   }
 
   const useCustomProvider = Boolean(selectedCustomProvider);
-  const useLmStudio =
-    !useCustomProvider &&
-    Boolean(settings.lmstudioBaseUrl) &&
-    configuredModelId === settings.lmstudioModelId;
+  const useLmStudio = isLmStudioSelected(configuredModelId, settings.lmstudioModelId);
+  if (useLmStudio && !settings.lmstudioBaseUrl?.trim()) {
+    throw new ChatProviderResolutionError(MISSING_LM_STUDIO_URL);
+  }
   const modelId = selectedCustomProvider?.remoteModelId ?? configuredModelId;
   const openAiApiKey =
     settings.openAiApiKey || envOpenAiApiKey || process.env.OPENAI_API_KEY;

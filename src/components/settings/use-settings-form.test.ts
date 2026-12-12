@@ -1,4 +1,5 @@
 import { deferred } from "@/test/deferred";
+import { renderToStaticMarkup } from "react-dom/server";
 import { Children, isValidElement, type DependencyList, type EffectCallback, type ReactNode, type SetStateAction } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PublicUserSettings } from "@/lib/user-settings";
@@ -157,6 +158,28 @@ it("saves loaded settings, the selected model, and entered provider keys", async
   });
   expect(onSaved).toHaveBeenCalledOnce();
 });
+it("keeps the local selection when clearing the URL until the editor explicitly picks OpenAI", async () => {
+  const id = "gpt-6.2-sol";
+  draw();
+  request.resolve(Response.json({ ...saved, modelId: id, lmstudioModelId: id }));
+  const form = await settle();
+  form.setLmstudioBaseUrl(" ");
+  const cleared = draw();
+  expect(cleared.isLmStudioSelected).toBe(true);
+  expect(cleared.error).toMatch(/LM Studio.*URL.*another provider/i);
+  await cleared.handleSave();
+  expect(patches()).toHaveLength(0);
+
+  cleared.selectModel({ id, provider: "openai" });
+  const switched = draw();
+  expect(switched.error).toBeNull();
+  expect(switched.isLmStudioSelected).toBe(false);
+  await switched.handleSave();
+  expect(JSON.parse(String(patches()[0][1]?.body))).toMatchObject({
+    modelId: id, lmstudioBaseUrl: null, lmstudioModelId: null,
+  });
+});
+
 it.each(["openai", "lmstudio"] as const)("saves an overlapping model ID for the chosen %s provider", async (provider) => {
   const id = "gpt-6.2-sol";
   draw();
@@ -262,8 +285,33 @@ function findSaveButton(node: ReactNode): { disabled?: boolean; onClick?: () => 
     if (found) return found;
   }
 }
+function modal() {
+  return render(() => SettingsModal({
+    displayName: "User", typo3BaseUrl: "https://typo3.test",
+    initialModel: { id: "gpt-6.2-sol", name: "gpt 6.2 sol", providerName: "LM Studio" },
+  }));
+}
+
+it("updates the conversation header from the saved model and provider without reloading", async () => {
+  const id = "gpt-6.2-sol";
+  const badge = () => renderToStaticMarkup(Children.toArray(modal().props.children).find(
+    (child) => isValidElement<{ title?: string }>(child) && child.props.title === id,
+  ));
+  expect(badge()).toContain("LM Studio");
+  modal().props.onOpenChange(true);
+  modal();
+  request.resolve(Response.json({ ...saved, modelId: id, lmstudioModelId: id }));
+  await vi.waitFor(() => expect(findSaveButton(modal())?.disabled).toBe(false));
+
+  const hosted = { ...saved, modelId: id, lmstudioModelId: null };
+  fetchMock.mockImplementation(async () => Response.json(hosted));
+  findSaveButton(modal())?.onClick?.();
+  await vi.waitFor(() => expect(modal().props.open).toBe(false));
+  expect(badge()).toContain("GPT-6.2 Sol");
+  expect(badge()).toContain("OpenAI");
+});
+
 it("disables the modal Save button until its settings draft is initialized", async () => {
-  const modal = () => render(() => SettingsModal({ displayName: "User", typo3BaseUrl: "https://typo3.test" }));
   let tree = modal();
   tree.props.onOpenChange(true);
   tree = modal();
@@ -296,7 +344,6 @@ function findKeyInput(node: ReactNode): { value?: string; onChange?: (event: { t
 }
 
 it("freezes editing and Close/Escape dismissal during a save and restores the draft on failure", async () => {
-  const modal = () => render(() => SettingsModal({ displayName: "User", typo3BaseUrl: "https://typo3.test" }));
   let tree = modal();
   tree.props.onOpenChange(true);
   tree = modal();
