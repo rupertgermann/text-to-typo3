@@ -112,6 +112,31 @@ export async function streamChatExchange({
       return new Response(null, { status: 204 });
     }
 
+    const retireApproval = (reason: string) => {
+      const deniedIds = turn.claimApproval?.(reason) ?? [];
+      return createUIMessageStreamResponse({
+        stream: createUIMessageStream({
+          originalMessages: uiMessages,
+          execute: ({ writer }) => {
+            for (const toolCallId of deniedIds) writer.write({ type: "tool-output-denied", toolCallId });
+            const id = crypto.randomUUID();
+            writer.write({ type: "text-start", id });
+            writer.write({ type: "text-delta", id, delta: reason });
+            writer.write({ type: "text-end", id });
+          },
+        }),
+      });
+    };
+    // A validated denial can be saved locally even if the model cannot continue.
+    const decisions = turn.continuation?.parts.flatMap((part) =>
+      isToolUIPart(part) && part.state === "approval-responded" ? [part.approval.approved] : [],
+    ) ?? [];
+    const allDenied = decisions.length > 0 && !decisions.includes(true);
+    const mcpSetupFailure = (error: unknown) => {
+      const message = getChatErrorMessage(error, "mcp");
+      return allDenied ? retireApproval(`Write proposals denied. ${message}`) : upstreamError(message);
+    };
+
     const nativeApprovalNames = turn.nativeApprovalNames;
     const nativeContinuation = nativeApprovalNames.length > 0;
     let nativeReadToolNames: string[] = [];
@@ -121,25 +146,12 @@ export async function streamChatExchange({
           ? null
           : await listMcpToolNamesByOperation({ accessToken: auth.accessToken });
         if (!catalog || catalog.write.includes("UploadFile")) {
-          const reason = "Send the TYPO3 request again in a new message to create a fresh approval.";
-          const deniedIds = turn.claimApproval?.(reason) ?? [];
-          return createUIMessageStreamResponse({
-            stream: createUIMessageStream({
-              originalMessages: uiMessages,
-              execute: ({ writer }) => {
-                for (const toolCallId of deniedIds) writer.write({ type: "tool-output-denied", toolCallId });
-                const id = crypto.randomUUID();
-                writer.write({ type: "text-start", id });
-                writer.write({ type: "text-delta", id, delta: reason });
-                writer.write({ type: "text-end", id });
-              },
-            }),
-          });
+          return retireApproval("Send the TYPO3 request again in a new message to create a fresh approval.");
         }
         nativeReadToolNames = catalog.read;
       } catch (error) {
         if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
-        return upstreamError(getChatErrorMessage(error, "mcp"));
+        return mcpSetupFailure(error);
       }
     }
 
@@ -157,6 +169,7 @@ export async function streamChatExchange({
       });
     } catch (error) {
       if (error instanceof ChatProviderResolutionError) {
+        if (allDenied) return retireApproval(`Write proposals denied. ${error.message}`);
         // The composer restores an unsent local draft. Other failures offer Retry on a saved message.
         if (error.code !== "missing_lm_studio_url") turn.newSubmission?.save();
         return badRequest(error.message, error.code);
@@ -170,18 +183,17 @@ export async function streamChatExchange({
 
     const uploadScope = { userId, conversationId };
     // The SDK handles approvals before the first model step, outside its step history.
-    let writeResolved = turn.continuation?.parts.some(
-      (part) => isToolUIPart(part) && part.state === "approval-responded" && !part.approval.approved,
-    ) ?? false;
+    let writeResolved = decisions.includes(false);
     const execution = createMcpExecution(signal, uploadScope, (receipt) => {
       checkpoint.record(receipt);
       writeResolved ||= isSuccessfulWriteResult({ toolName: getToolName(receipt), output: receipt.output });
     });
+    if (nativeContinuation && providerResolution.providerKind !== "openai") {
+      if (allDenied) return retireApproval("Write proposals denied. You can send a new message.");
+      return badRequest("Continue the saved approval with an OpenAI model.");
+    }
     let tools;
     try {
-      if (nativeContinuation && providerResolution.providerKind !== "openai") {
-        return badRequest("Continue the saved approval with an OpenAI model.");
-      }
       tools = nativeContinuation
         ? {
             typo3: providerResolution.provider.tools.mcp({
@@ -200,7 +212,7 @@ export async function streamChatExchange({
           });
     } catch (error) {
       turn.newSubmission?.save();
-      return upstreamError(getChatErrorMessage(error, "mcp"));
+      return mcpSetupFailure(error);
     }
 
     if (!nativeContinuation) tools = addWebSearchTool({ providerResolution, tools });
@@ -240,7 +252,15 @@ export async function streamChatExchange({
 
     const system = [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n");
     const contextBudget = { contextWindow: providerResolution.contextWindow, system, tools };
-    const budgetedModelMessages = budgetModelMessages(modelMessages, contextBudget);
+    let budgetedModelMessages;
+    try {
+      budgetedModelMessages = budgetModelMessages(modelMessages, contextBudget);
+    } catch (error) {
+      if (!(error instanceof ContextBudgetError)) throw error;
+      return allDenied
+        ? retireApproval("Write proposals denied. This turn exceeds the model's context window. You can send a new message.")
+        : badRequest(error.message, "context_window_exceeded");
+    }
     if (signal.aborted) return new Response(null, { status: 204 });
     turn.newSubmission?.save();
     turn.claimApproval?.();
@@ -361,9 +381,6 @@ export async function streamChatExchange({
     streaming = true;
     return response;
   } catch (error) {
-    if (error instanceof ContextBudgetError) {
-      return badRequest(error.message, "context_window_exceeded");
-    }
     if (error instanceof ChatTurnResolutionError) {
       if (error.status === 409) {
         return apiError(error.code ?? "completed_tool_results", error.message, 409);

@@ -315,7 +315,7 @@ async function resolveApprovalContinuationTurn({
         return {
           ...part,
           state: "output-denied" as const,
-          approval: { id: part.approval.id, approved: false as const, reason: retirementReason },
+          approval: { id: part.approval.id, approved: false as const, reason: part.approval.reason ?? retirementReason },
         };
       }).concat({ type: "text", text: retirementReason }) : approvedParts;
       const claimed = db

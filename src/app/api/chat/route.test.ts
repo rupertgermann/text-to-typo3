@@ -1545,32 +1545,72 @@ describe("chat route integration", () => {
     expect(await persistedUiMessages(conversationId)).toEqual([]);
   });
 
-  it("keeps an oversized approval continuation pending without executing it", async () => {
+  it.each(["context limit", "missing provider", "MCP outage"])("allows a denial and a fresh turn when blocked by %s", async (failure) => {
+    const conversationId = "large-denial";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({
+        toolCallId: "pending", toolName: "WriteTable",
+        argumentsJson: JSON.stringify({ table: "pages", data: { title: "Page", description: "A".repeat(900) } }),
+      }),
+      createTextResponse({ text: "Next answer." }),
+    ] });
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", modelContextWindow: 4096,
+    });
+    const chat = new Chat({ transport: stoppableTransport(conversationId) });
+    await chat.sendMessage({ text: failure === "context limit" ? "Create a page " + "A".repeat(1200) : "Create a page" });
+    const proposal = chat.lastMessage?.parts.find(isToolUIPart);
+    if (proposal?.state !== "approval-requested") throw new Error("Expected approval");
+
+    const reason = failure === "missing provider" ? "Keep the old page." : undefined;
+    if (failure === "missing provider") await db.update(userSettings).set({ lmstudio_base_url: null });
+    if (failure === "MCP outage") {
+      resetMcpCachesForTests();
+      vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+    }
+    await chat.addToolApprovalResponse({ id: proposal.approval.id, approved: false, reason });
+    await chat.sendMessage();
+
+    expect(chat.error).toBeUndefined();
+    expect(chat.lastMessage?.parts.find(isToolUIPart)).toMatchObject({ state: "output-denied" });
+    expect((await persistedUiMessages(conversationId)).at(-1)?.parts.find(isToolUIPart)).toMatchObject({
+      state: "output-denied", approval: { approved: false, ...(reason ? { reason } : {}) },
+    });
+    expect(fakeModel.chatRequests).toHaveLength(1);
+    if (failure === "missing provider") await db.update(userSettings).set({ lmstudio_base_url: fakeModel.url });
+    if (failure === "MCP outage") vi.unstubAllGlobals();
+    await chat.sendMessage({ text: "What next?" });
+    expect(chat.lastMessage?.parts).toContainEqual(expect.objectContaining({ text: "Next answer." }));
+    expect(fakeMcp.toolCalls).toEqual([]);
+  });
+
+  it.each([true, false])("keeps an oversized batch pending if any write is approved (all approved: %s)", async (allApproved) => {
     const conversationId = "large-approval";
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [] });
     await seedTokenModeConversation({
       conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages",
     });
-    const pending = {
-      type: "tool-WriteTable", toolCallId: "write", state: "approval-requested",
-      input: { table: "pages" }, approval: { id: "approval" },
-    } satisfies UIMessage["parts"][number];
+    const pending = ["one", "two"].map((id) => ({
+      type: "tool-WriteTable", toolCallId: id, state: "approval-requested",
+      input: { table: "pages", data: { description: "x".repeat(7000) } }, approval: { id },
+    } as const));
     await db.insert(messages).values([
       { id: "question", conversation_id: conversationId, role: "user", content: "Create a page", created_at: 1 },
-      { id: "reply", conversation_id: conversationId, role: "assistant", content: "", tool_calls: JSON.stringify([pending]), created_at: 2 },
+      { id: "reply", conversation_id: conversationId, role: "assistant", content: "", tool_calls: JSON.stringify(pending), created_at: 2 },
     ]);
     const before = await persistedUiMessages(conversationId);
     const response = await postChatMessages({
       conversationId,
-      messages: [{ ...before[1], parts: [{
-        ...pending, state: "approval-responded",
-        approval: { id: "approval", approved: false, reason: "x".repeat(14000) },
-      }] }],
+      messages: [{ ...before[1], parts: pending.map((part, index) => ({
+        ...part, state: "approval-responded",
+        approval: { id: part.approval.id, approved: allApproved || index === 1 },
+      })) }],
     });
 
-    await response.text();
     expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "context_window_exceeded" } });
     expect(await persistedUiMessages(conversationId)).toEqual(before);
     expect(fakeMcp.toolCalls).toEqual([]);
     expect(fakeModel.chatRequests).toEqual([]);
