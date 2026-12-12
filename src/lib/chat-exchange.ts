@@ -32,7 +32,7 @@ import {
   createWriteCheckpoint,
   persistResponseMessage,
 } from "@/lib/chat-turn-persistence";
-import { budgetModelMessages } from "@/lib/context-budget";
+import { budgetModelMessages, ContextBudgetError, getMaxOutputTokens } from "@/lib/context-budget";
 import { tryAcquireConversation } from "@/lib/conversation-admission";
 import { db } from "@/lib/db";
 import { messages } from "@/lib/db/schema";
@@ -97,29 +97,15 @@ export async function streamChatExchange({
     const userId = auth.user.id;
     const env = getEnv();
 
-    let turn;
-    try {
-      turn = await resolveChatTurn({
-        conversationId,
-        expectedLastMessageId,
-        messageId,
-        trigger,
-        uiMessages,
-        userId,
-        accessToken: auth.accessToken,
-      });
-    } catch (error) {
-      if (error instanceof ChatTurnResolutionError) {
-        if (error.status === 409) {
-          return apiError(error.code ?? "completed_tool_results", error.message, 409);
-        }
-        return error.status === 404
-          ? notFound(error.message)
-          : badRequest(error.message);
-      }
-
-      throw error;
-    }
+    const turn = await resolveChatTurn({
+      conversationId,
+      expectedLastMessageId,
+      messageId,
+      trigger,
+      uiMessages,
+      userId,
+      accessToken: auth.accessToken,
+    });
 
     const nativeApprovalNames = turn.nativeApprovalNames;
     const nativeContinuation = nativeApprovalNames.length > 0;
@@ -166,6 +152,8 @@ export async function streamChatExchange({
       });
     } catch (error) {
       if (error instanceof ChatProviderResolutionError) {
+        // Retry needs a saved user message after provider or MCP setup failures.
+        turn.newSubmission?.save();
         return badRequest(error.message);
       }
 
@@ -199,7 +187,7 @@ export async function streamChatExchange({
             execution,
           });
     } catch (error) {
-      if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
+      turn.newSubmission?.save();
       return upstreamError(getChatErrorMessage(error, "mcp"));
     }
 
@@ -207,23 +195,17 @@ export async function streamChatExchange({
 
     if (signal.aborted) return new Response(null, { status: 204 });
 
-    try {
-      turn.claimApproval?.();
-    } catch (error) {
-      if (error instanceof ChatTurnResolutionError) return badRequest(error.message);
-      throw error;
-    }
-
     const dbMessages = await db.query.messages.findMany({
       where: eq(messages.conversation_id, conversationId),
       orderBy: [asc(messages.created_at)],
     });
 
+    const replacement = turn.continuation ?? turn.historyChange?.userMessage;
     const originalMessages: UIMessage[] = dbMessages
       .filter((msg) => !turn.historyChange?.removeMessageIds.includes(msg.id))
       .map((msg) =>
-        turn.historyChange?.userMessage?.id === msg.id
-          ? turn.historyChange.userMessage
+        replacement?.id === msg.id
+          ? replacement
           : {
               id: msg.id,
               role: msg.role as UIMessage["role"],
@@ -233,9 +215,11 @@ export async function streamChatExchange({
             },
       );
 
+    if (turn.newSubmission) originalMessages.push(turn.newSubmission.message);
+
     const checkpoint = createWriteCheckpoint(
       conversationId,
-      turn.continuationAssistantMessageId ? originalMessages.at(-1) : undefined,
+      turn.continuation ?? undefined,
     );
     const modelInputMessages = prepareMessagesForModelInput(originalMessages);
     const modelMessages = await convertToModelMessages(
@@ -245,24 +229,26 @@ export async function streamChatExchange({
       })),
     );
 
-    const budgetedModelMessages = budgetModelMessages(modelMessages, {
-      contextWindow: providerResolution.contextWindow,
-      reservedOutputTokens: 4096,
-    });
+    const system = [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n");
+    const contextBudget = { contextWindow: providerResolution.contextWindow, system, tools };
+    const budgetedModelMessages = budgetModelMessages(modelMessages, contextBudget);
+    if (signal.aborted) return new Response(null, { status: 204 });
+    turn.newSubmission?.save();
+    turn.claimApproval?.();
 
-    const nativeApprovedParts = nativeContinuation
-      ? originalMessages.filter((message) => message.id === turn.continuationAssistantMessageId).flatMap((message) => message.parts).filter(
+    const nativeApprovedParts = nativeContinuation && turn.continuation
+      ? turn.continuation.parts.filter(
           (part) => part.type === "dynamic-tool" && part.toolName.startsWith("mcp.") &&
             part.state === "approval-responded" && part.approval.approved,
         )
       : [];
-    if (signal.aborted) return new Response(null, { status: 204 });
 
     // Stop new work without aborting the SDK stream that records dispatched writes.
     const result = streamText({
       model: providerResolution.model,
       maxRetries: 0,
-      system: [SYSTEM_PROMPT, env.TYPO3_MCP_SYSTEM_PROMPT].filter(Boolean).join("\n\n"),
+      maxOutputTokens: getMaxOutputTokens(providerResolution.contextWindow),
+      system,
       messages: budgetedModelMessages,
       onError: ({ error }) => providerFailure.abort(error),
       stopWhen: [stepCountIs(nativeContinuation ? 1 : maxSteps), () => signal.aborted || execution.hasUnknownOutcome()],
@@ -280,9 +266,9 @@ export async function streamChatExchange({
           }
         },
       }),
-      prepareStep: ({ stepNumber, steps }) => {
+      prepareStep: ({ stepNumber, steps, messages: stepMessages }) => {
         signal.throwIfAborted();
-        return getAgentLoopStepOptions({
+        const stepOptions = getAgentLoopStepOptions({
           isChatCompletionsPath: providerResolution.isChatCompletionsPath,
           userText: turn.userText,
           stepNumber,
@@ -290,16 +276,18 @@ export async function streamChatExchange({
           steps,
           pendingUpload: execution.hasPendingUpload(),
         });
+        return { ...stepOptions, messages: budgetModelMessages(stepMessages, contextBudget) };
       },
     });
 
     let streamFailed = false;
     const handleError = (error: unknown) => {
       streamFailed = true;
+      if (error instanceof ContextBudgetError) return error.message;
       return getChatErrorMessage(error, "provider");
     };
     const stream = createUIMessageStream({
-      originalMessages: turn.continuationAssistantMessageId
+      originalMessages: turn.continuation
         ? originalMessages
         : undefined,
       generateId: () => checkpoint.id,
@@ -362,6 +350,20 @@ export async function streamChatExchange({
     });
     streaming = true;
     return response;
+  } catch (error) {
+    if (error instanceof ContextBudgetError) {
+      return badRequest(error.message, "context_window_exceeded");
+    }
+    if (error instanceof ChatTurnResolutionError) {
+      if (error.status === 409) {
+        return apiError(error.code ?? "completed_tool_results", error.message, 409);
+      }
+      return error.status === 404
+        ? notFound(error.message)
+        : badRequest(error.message);
+    }
+
+    throw error;
   } finally {
     if (!streaming) release();
   }

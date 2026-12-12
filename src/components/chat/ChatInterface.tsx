@@ -39,6 +39,7 @@ import {
   extractMessageText,
 } from "@/lib/chat-message-parts";
 import { readApiErrorMessage } from "@/lib/api-client";
+import { CONTEXT_WINDOW_EXCEEDED } from "@/lib/context-budget";
 import { MISSING_LM_STUDIO_URL } from "@/lib/models";
 import { revalidateClientQueries, serializeClientQueryKey } from "@/lib/client-query";
 import {
@@ -668,7 +669,7 @@ export function ChatInterface({
                           <RefreshCw className="h-3.5 w-3.5" />
                           Refresh conversation
                         </Button>
-                      ) : !shouldRestoreDraft(error) ? (
+                      ) : !shouldRestoreDraft(error) && error.message !== CONTEXT_WINDOW_EXCEEDED ? (
                         <Button
                           type="button"
                           variant="destructive"
@@ -904,6 +905,9 @@ export function ChatInterface({
 }
 
 function getChatErrorDisplayMessage(error: Error): string {
+  if (error.message.includes('"context_window_exceeded"') || error.message === CONTEXT_WINDOW_EXCEEDED) {
+    return CONTEXT_WINDOW_EXCEEDED;
+  }
   if (isHistoryConflict(error)) {
     return "This conversation has changed. Refresh to review the latest messages. Your draft will stay in the composer.";
   }
@@ -929,6 +933,7 @@ function isHistoryConflict(error: Error): boolean {
 
 function shouldRestoreDraft(error: Error): boolean {
   return isHistoryConflict(error) ||
+    error.message.includes('"context_window_exceeded"') ||
     error.message.includes(MISSING_LM_STUDIO_URL) ||
     error.message.includes('"completed_tool_results"') ||
     error.message.includes('"conversation_busy"');
