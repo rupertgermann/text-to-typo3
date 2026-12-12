@@ -564,6 +564,9 @@ describe("chat route integration", () => {
     { failure: "partial write", options: { toolResults: { WriteTable: {
       isError: true, content: [{ type: "text", text: "Parent record created but error creating child records: Missing title" }],
     } } } },
+    { failure: "inline validation after parent creation", options: { toolResults: { WriteTable: {
+      isError: true, content: [{ type: "text", text: "Invalid input: Inline relation links.parent at index 0 references uid 42 which does not belong to the current parent record. Embedded relations cannot be moved between parents." }],
+    } } } },
   ])("protects the first write and blocks its queued write after receiving an invalid reply ($failure)", async ({ options }) => {
     fakeMcp = await startFakeMcpServer(options);
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [

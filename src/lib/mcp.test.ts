@@ -233,6 +233,8 @@ describe("MCP uncertain write execution", () => {
     { result: wrapped({ success: false, message: "Connection lost" }), outcome: "unknown" },
     { result: { isError: true, content: [{ type: "text", text: "Translation record was created (uid 37), but applying the translated field values failed: Invalid title" }] }, outcome: "unknown" },
     { result: { isError: true, content: [{ type: "text", text: "Validation error: Missing title" }] }, outcome: "rejected" },
+    { result: wrapped({ isError: true, message: "Validation failed: Inline relation links.parent at index 0 references uid 42" }), outcome: "unknown" },
+    { result: { isError: true, message: "Invalid input: Record UID is required for update action" }, outcome: "rejected" },
     { result: { isError: true, message: "Missing title" }, outcome: "rejected" },
     { result: wrapped({ isError: true, message: "Missing title" }), outcome: "rejected" },
     { result: wrapped({ uid: 42, success: false, message: "Invalid title" }), outcome: "rejected" },

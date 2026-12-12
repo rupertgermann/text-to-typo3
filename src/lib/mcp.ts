@@ -254,13 +254,14 @@ function uploadHasSource(input: unknown): boolean {
 
 function writeTableOutcome(result: Record<string, unknown>, data: Record<string, unknown>) {
   if (result.isError === true || data.isError === true || result.success === false || data.success === false) {
-    // WriteTable also sets isError after a parent or translation has been created.
-    // Only explicit pre-write rejections are safe to retry.
+    // Inline validation can fail after TYPO3 creates the parent. Generic
+    // "Invalid input" and "Validation failed" errors are not safe to retry.
     const first = Array.isArray(data.content) ? data.content[0] : undefined;
     const reason = data.message ?? data.error ?? (isRecord(first) ? first.text : undefined);
     const rejected = typeof reason === "string" && (
-      /^(?:Validation (?:error|failed)|Operation vetoed|Permission denied):/i.test(reason) ||
-      /^(?:Missing|Invalid) (?:required )?(?:title|field|input|parameter|action|argument)\b/i.test(reason)
+      /^(?:Validation error|Operation vetoed|Permission denied):/i.test(reason) ||
+      /^(?:Missing|Invalid) (?:required )?(?:title|field|parameter|action|argument)\b/i.test(reason) ||
+      /^(?:Invalid input|Validation failed): (?:Action|Table name|Page ID \(pid\)|Record UID|Data|sys_language_uid) is required\b/i.test(reason)
     );
     return rejected ? "rejected" : "unknown";
   }
