@@ -53,6 +53,38 @@ describe("chat route integration", () => {
     testDatabase = null;
   });
 
+  it.each(["ReadTable", "WriteTable"])("keeps a confirmed write when a later %s reuses its call ID", async (secondTool) => {
+    const conversationId = "repeated-tool-id";
+    let writes = 0;
+    fakeMcp = await startFakeMcpServer({ toolResults: {
+      get WriteTable() {
+        return ++writes === 1 ? { table: "pages", uid: 123 } : { isError: true, message: "Missing title" };
+      },
+    } });
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({ toolCallId: "call_0", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages", data: { title: "Page" } }) }),
+      createToolCallResponse({ toolCallId: "call_0", toolName: secondTool, argumentsJson: JSON.stringify({ table: "pages", uid: 123 }) }),
+      createTextResponse({ text: "Finished" }),
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", autoApproveWrites: true });
+
+    const chat = new Chat({ transport: stoppableTransport(conversationId, { autoApproveWrites: true }) });
+    await chat.sendMessage({ text: "Create a page" });
+    expect(chat.error).toBeUndefined();
+    const saved = await persistedUiMessages(conversationId);
+    for (const transcript of [chat.messages, saved]) {
+      const calls = transcript.at(-1)?.parts.filter(isToolUIPart) ?? [];
+      expect(calls.map((part) => part.type)).toEqual(["tool-WriteTable", `tool-${secondTool}`]);
+      expect(calls[0].toolCallId).not.toBe(calls[1].toolCallId);
+      expect(calls[0]).toMatchObject({ state: "output-available", output: { uid: 123 } });
+      expect(deriveQueuedWorkspaceChanges(transcript, fakeMcp.url).count).toBe(1);
+    }
+    const retry = await postChatMessages({ conversationId, messageId: saved[0].id, expectedLastMessageId: saved.at(-1)?.id, messages: [saved[0]] });
+    expect(retry.status).toBe(409);
+    expect(await retry.text()).toContain("completed_tool_results");
+    expect(fakeMcp.toolCalls.map(({ name }) => name)).toEqual(["WriteTable", secondTool]);
+  });
+
   it.each(["MCP result", "model reply"])("protects a write on restart while waiting for the %s", async (waitingFor) => {
     const conversationId = "interrupted";
     fakeMcp = await startFakeMcpServer();

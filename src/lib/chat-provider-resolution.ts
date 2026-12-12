@@ -60,17 +60,41 @@ function interruptibleProvider(signal?: AbortSignal): LanguageModelMiddleware {
         ].filter((source) => source !== undefined)),
       };
     },
-    async wrapStream({ doStream }) {
+    async wrapStream({ doStream, params }) {
       const result = await doStream();
       const reader = result.stream.getReader();
+      // Some providers restart their IDs at call_0 on every step. The SDK keys
+      // both streamed inputs and completed receipts by ID in the same message.
+      const usedIds = new Set(params.prompt.flatMap((message) => message.role === "assistant"
+        ? message.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : [])
+        : []));
+      const inputs = new Map<string, string>();
+      function reserveId(id: string) {
+        const unique = usedIds.has(id) ? `call_${crypto.randomUUID()}` : id;
+        usedIds.add(unique);
+        return unique;
+      }
+
       return {
         ...result,
         stream: new ReadableStream({
           async pull(controller) {
             try {
               const { done, value } = await reader.read();
-              if (done) controller.close();
-              else controller.enqueue(value);
+              if (done) return controller.close();
+              if (value.type === "tool-input-start" && !value.providerExecuted) {
+                if (inputs.has(value.id)) throw new Error("Overlapping tool inputs share an ID.");
+                inputs.set(value.id, reserveId(value.id));
+              }
+              if (value.type === "tool-input-start" || value.type === "tool-input-delta" || value.type === "tool-input-end") {
+                controller.enqueue({ ...value, id: inputs.get(value.id) ?? value.id });
+              } else if (value.type === "tool-call" && !value.providerExecuted) {
+                const toolCallId = inputs.get(value.toolCallId) ?? reserveId(value.toolCallId);
+                inputs.delete(value.toolCallId);
+                controller.enqueue({ ...value, toolCallId });
+              } else {
+                controller.enqueue(value);
+              }
             } catch (error) {
               // A rejected stream would tear down the SDK's parallel tool-result
               // stream. An error part lets it drain already-dispatched writes.
