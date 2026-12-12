@@ -1,6 +1,6 @@
 import { deferred } from "@/test/deferred";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { DefaultChatTransport, isToolUIPart, type UIMessage } from "ai";
 import { Chat } from "@ai-sdk/react";
 import { NextRequest } from "next/server";
@@ -50,6 +50,94 @@ describe("chat route integration", () => {
     vi.unstubAllEnvs();
     testDatabase?.cleanup();
     testDatabase = null;
+  });
+
+  it.each(["MCP result", "model reply"])("protects a write on restart while waiting for the %s", async (waitingFor) => {
+    const conversationId = "interrupted";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [
+      createToolCallResponse({ toolCallId: "create-page", toolName: "WriteTable", argumentsJson: JSON.stringify({ action: "create", table: "pages" }) }),
+      createTextResponse({ text: "Created." }),
+    ] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", autoApproveWrites: true });
+
+    const paused = deferred<void>();
+    const resume = deferred<void>();
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+      const response = await realFetch(...args);
+      if (waitingFor === "MCP result"
+        ? String(args[0]).startsWith(fakeMcp!.url) && fakeMcp!.toolCalls.length === 1
+        : String(args[0]).startsWith(fakeModel!.url) && fakeModel!.chatRequests.length === 2) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return response;
+    });
+    const request = { conversationId, text: "Create a page", autoApproveWrites: true };
+    const original = await postChat(request);
+    const finished = original.text();
+    await paused.promise;
+
+    // Load fresh routes with their own SQLite connection and no process-local lock.
+    vi.resetModules();
+    const { resetDatabaseForTests } = await import("@/lib/db");
+    try {
+      const { GET } = await import("../conversations/[id]/route");
+      const { POST: replay } = await import("./route");
+      const response = await GET(new NextRequest("http://localhost/api/conversations/interrupted"), {
+        params: Promise.resolve({ id: conversationId }),
+      });
+      const { messages: saved } = await response.json();
+      expect(saved).toHaveLength(2);
+      expect(JSON.parse(saved[1].tool_calls)).toMatchObject([{
+        toolCallId: "create-page", state: "output-available",
+        output: waitingFor === "MCP result" ? { _meta: { outcome: "unknown" } } : { uid: 123 },
+      }]);
+      for (const action of ["Retry", "Edit", "Regenerate"]) {
+        const regenerate = action === "Regenerate";
+        const retry = await replay(new NextRequest("http://localhost/api/chat", {
+          method: "POST",
+          body: JSON.stringify({
+            conversationId,
+            autoApproveWrites: true,
+            messageId: saved[regenerate ? 1 : 0].id,
+            trigger: regenerate ? "regenerate-message" : "submit-message",
+            messages: [{ role: "user", id: saved[0].id, parts: [{ type: "text", text: action === "Edit" ? "Change it" : saved[0].content }] }],
+          }),
+        }));
+        expect(retry.status).toBe(409);
+        expect(await retry.text()).toContain(waitingFor === "MCP result" ? "Check the TYPO3 workspace" : "Completed TYPO3 changes");
+      }
+      expect(fakeMcp.toolCalls).toHaveLength(1);
+    } finally {
+      resetDatabaseForTests();
+      resume.resolve();
+      await finished;
+    }
+  });
+
+  it.each(["INSERT", "UPDATE"])("stops the queue if SQLite rejects the first write checkpoint on %s", async (operation) => {
+    const conversationId = "failed-checkpoint";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [{ chunks: [
+      { choices: [{ index: 0, delta: { role: "assistant", tool_calls: ["first", "queued"].map((id, index) => ({
+        index, id, type: "function", function: { name: "WriteTable", arguments: JSON.stringify({ action: "create", table: "pages" }) },
+      })) }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ] }] });
+    await seedTokenModeConversation({ conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages", autoApproveWrites: true });
+    db.run(sql.raw(`
+      CREATE TEMP TRIGGER fail_first_save BEFORE ${operation} ON messages
+      WHEN NEW.role = 'assistant' AND json_array_length(NEW.tool_calls) = 1
+      BEGIN SELECT RAISE(FAIL, 'could not save checkpoint'); END;
+    `));
+    const request = { conversationId, text: "Create pages", autoApproveWrites: true };
+    const response = await postChat(request);
+    await response.text();
+    expect(fakeMcp.toolCalls).toHaveLength(operation === "INSERT" ? 0 : 1);
+    expect(fakeModel.chatRequests).toHaveLength(1);
+    expect((await latestAssistantMessage(conversationId))?.tool_calls).toContain('"outcome":"blocked"');
   });
 
   it("does not dispatch a write or another model step after SDK Stop", async () => {
