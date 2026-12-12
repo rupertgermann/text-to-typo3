@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,8 +27,15 @@ function scaffoldFixture(shellEnv: Record<string, string> = {}) {
   const calls = path.join(directory, "commands.log");
   writeFileSync(calls, "");
   mkdirSync(bin);
-  for (const command of ["ddev", "composer", "php"]) {
-    writeFileSync(path.join(bin, command), '#!/bin/sh\necho "$0 $*" >> "$CALLS"\n', { mode: 0o755 });
+  for (const command of ["ddev", "composer", "php", "shell"]) {
+    writeFileSync(path.join(bin, command), `#!/bin/sh
+echo "$0 $*" >> "$CALLS"
+if [ "$ECHO_SECRETS" ]; then
+  echo "$TYPO3_SETUP_ADMIN_PASSWORD"
+  echo "$TYPO3_BE_USER_PASSWORD $TYPO3_OAUTH_CLIENT_SECRET" >&2
+fi
+if [ "$2" = "extension:setup" ] && [ -f "$CALLS.fail" ]; then exit 1; fi
+`, { mode: 0o755 });
   }
   const invoke = (...args: string[]) => {
     const result = spawnSync(process.execPath, [scaffoldScript, ...args], {
@@ -35,6 +43,7 @@ function scaffoldFixture(shellEnv: Record<string, string> = {}) {
       env: {
         NODE_ENV: "test",
         PATH: bin,
+        SHELL: path.join(bin, "shell"),
         CALLS: calls,
         TYPO3_OAUTH_CLIENT_ID: "new-client",
         TYPO3_OAUTH_CLIENT_SECRET: "new-secret",
@@ -50,8 +59,101 @@ function scaffoldFixture(shellEnv: Record<string, string> = {}) {
     const result = invoke(...args);
     expect(result.status, result.stderr).toBe(0);
   };
-  return { directory, calls, invoke, run, envPath: path.join(directory, ".env.local") };
+  const scaffoldDir = path.join(directory, "typo3-instance", ".codex-scaffold");
+  return {
+    directory, calls, invoke, run,
+    envPath: path.join(directory, ".env.local"),
+    summaryPath: path.join(scaffoldDir, "summary.md"),
+    statePath: path.join(scaffoldDir, "state.json"),
+  };
 }
+
+describe("scaffold lifecycle", () => {
+  it("writes private files and prints only where to find credentials, even when a command echoes them", () => {
+    const secret = randomUUID();
+    const { invoke, statePath, envPath, summaryPath } = scaffoldFixture({
+      ECHO_SECRETS: "1",
+      TYPO3_OAUTH_CLIENT_SECRET: secret,
+      TYPO3_SCAFFOLD_OAUTH_CLIENT_COMMAND: `register ${secret}`,
+    });
+    const preview = invoke("--dry-run");
+    const result = invoke();
+    expect(result.status).toBe(0);
+    const { credentials } = JSON.parse(readFileSync(statePath, "utf8"));
+    const logs = result.stdout + result.stderr + preview.stdout + preview.stderr;
+    for (const password of [secret, credentials.adminPassword, credentials.editorPassword]) {
+      expect(logs.includes(password)).toBe(false);
+    }
+    expect(result.stdout).toContain(".codex-scaffold/state.json");
+    for (const file of [envPath, statePath, summaryPath]) {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("refreshes a completed scaffold from saved credentials without running commands or hooks", () => {
+    const { run, calls, envPath, summaryPath } = scaffoldFixture({
+      TYPO3_OAUTH_CLIENT_ID: "",
+      TYPO3_OAUTH_CLIENT_SECRET: "",
+      TYPO3_SCAFFOLD_DEMO_CONTENT_COMMAND: "seed-demo",
+    });
+    run("--project-name", "custom");
+    const original = readFileSync(envPath, "utf8");
+    const summary = readFileSync(summaryPath, "utf8");
+    const provisioned = readFileSync(calls, "utf8");
+    expect(provisioned).toContain("seed-demo");
+    writeFileSync(envPath, "SESSION_SECRET=untouched\nTYPO3_TEST_EDITOR_PASSWORD=stale\n");
+    writeFileSync(summaryPath, "stale");
+
+    run("--force");
+
+    expect(readFileSync(calls, "utf8")).toBe(provisioned);
+    const restored = parseEnv(readFileSync(envPath, "utf8"));
+    expect(restored).toEqual({ ...parseEnv(original), SESSION_SECRET: "untouched" });
+    expect(readFileSync(summaryPath, "utf8")).toBe(summary);
+  });
+
+  it("keeps credentials after a late failure and resumes without recreating accounts", () => {
+    const { invoke, run, calls, statePath, envPath } = scaffoldFixture({
+      TYPO3_OAUTH_CLIENT_ID: "",
+      TYPO3_OAUTH_CLIENT_SECRET: "",
+    });
+    writeFileSync(`${calls}.fail`, "");
+    const failed = invoke();
+    expect(failed.status).toBe(1);
+    expect(readFileSync(calls, "utf8")).toContain("backend:user:create");
+    const saved = JSON.parse(readFileSync(statePath, "utf8"));
+    expect(saved.status).toBe("incomplete");
+    expect(Boolean(saved.credentials.adminPassword && saved.credentials.editorPassword)).toBe(true);
+    expect(existsSync(envPath)).toBe(false);
+
+    rmSync(`${calls}.fail`);
+    writeFileSync(calls, "");
+    run();
+
+    const retry = readFileSync(calls, "utf8");
+    expect(retry).toContain("extension:setup");
+    expect(retry).not.toMatch(/create-project|setup --force|backend:user:create/);
+    const completed = JSON.parse(readFileSync(statePath, "utf8"));
+    expect(completed.status).toBe("complete");
+    expect(completed.credentials).toEqual(saved.credentials);
+    const settings = parseEnv(readFileSync(envPath, "utf8"));
+    expect(settings.TYPO3_TEST_EDITOR_PASSWORD).toBe(saved.credentials.editorPassword);
+    expect(settings.TYPO3_OAUTH_CLIENT_SECRET).toBe(saved.oauthClientSecret);
+  });
+
+  it("stops without printing or overwriting damaged credential state", () => {
+    const { invoke, calls, statePath } = scaffoldFixture();
+    const secret = randomUUID();
+    mkdirSync(path.dirname(statePath), { recursive: true });
+    writeFileSync(statePath, secret);
+    const result = invoke("--force");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("state.json");
+    expect(result.stderr.includes(secret.slice(0, 6))).toBe(false);
+    expect(readFileSync(calls, "utf8")).toBe("");
+    expect(readFileSync(statePath, "utf8")).toBe(secret);
+  });
+});
 
 describe("scaffold environment file", () => {
   it.each(["setup", "force", "dry-run"])("rejects a different token connection before %s", (mode) => {

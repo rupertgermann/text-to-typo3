@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile, access } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { createInterface } from "node:readline";
 import nextEnv from "@next/env";
 
 const DEFAULT_INSTANCE_DIR = "typo3-instance";
@@ -12,7 +13,7 @@ const DEFAULT_TEST_EDITOR_EMAIL = "editor@example.com";
 const DEFAULT_ADMIN_USERNAME = "admin";
 const DEFAULT_ADMIN_EMAIL = "admin@example.com";
 const DEFAULT_PHP_VERSION = "8.3";
-const SCAFFOLD_STATE_VERSION = 2;
+const SCAFFOLD_STATE_VERSION = 3;
 
 function parseArgs(argv) {
   const options = {
@@ -72,10 +73,6 @@ function commandString(command, args = []) {
   return [command, ...args].map(shellQuote).join(" ");
 }
 
-function shellCommandString(commandLine) {
-  return commandString(process.env.SHELL || "bash", ["-lc", commandLine]);
-}
-
 function humanList(values) {
   if (values.length === 0) return "";
   if (values.length === 1) return values[0];
@@ -96,16 +93,24 @@ async function ensureDir(dirPath) {
   await mkdir(dirPath, { recursive: true });
 }
 
-async function run(command, args, { cwd, env } = {}) {
+async function run(command, args, { cwd, env, secrets }) {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
       env: { ...process.env, ...env },
-      stdio: "inherit",
+      stdio: ["inherit", "pipe", "pipe"],
     });
 
+    // Redact complete lines so a password split between chunks cannot leak.
+    for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      createInterface({ input }).on("line", (line) => {
+        for (const secret of secrets) line = line.replaceAll(secret, "[redacted]");
+        output.write(`${line}\n`);
+      });
+    }
+
     child.on("error", reject);
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       if (signal) {
         reject(new Error(`${command} was terminated by ${signal}`));
         return;
@@ -149,13 +154,38 @@ function normalizeCommandHook(value) {
 
 async function writeFileIfChanged(filePath, content) {
   const existing = (await fileExists(filePath)) ? await readFile(filePath, "utf8") : null;
+  if (existing !== null) await chmod(filePath, 0o600);
   if (existing === content) {
     return false;
   }
 
   await ensureDir(path.dirname(filePath));
-  await writeFile(filePath, content, "utf8");
+  await writeFile(filePath, content, { mode: 0o600 });
   return true;
+}
+
+async function loadState(filePath) {
+  try {
+    const saved = JSON.parse(await readFile(filePath, "utf8"));
+    // Version 2 only wrote state after provisioning succeeded.
+    if (saved?.version === 2) saved.status = "complete";
+    if (saved?.version === 2 || saved?.version === SCAFFOLD_STATE_VERSION) {
+      if (saved.status === "complete" && saved.envFile && saved.summaryMarkdown) return saved;
+      if (saved.status === "incomplete" && saved.credentials?.adminPassword &&
+          saved.credentials.editorPassword && saved.oauthClientId && saved.oauthClientSecret) return saved;
+    }
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    // JSON parser errors can include the contents of the credential file.
+  }
+  throw new Error(`Cannot safely use the saved scaffold. Check ${filePath} before retrying.`);
+}
+
+async function saveState(filePath, state) {
+  // Keep the last checkpoint intact if writing the next one fails.
+  const pending = `${filePath}.${crypto.randomUUID()}.tmp`;
+  await writeFile(pending, JSON.stringify(state, null, 2), { mode: 0o600, flag: "wx" });
+  await rename(pending, filePath);
 }
 
 function readDevelopmentEnv(repoRoot) {
@@ -285,10 +315,10 @@ function buildScaffoldSummary({
     .join("\n");
 }
 
-function buildPlan(config) {
+function buildPlan(config, saved) {
   const siteUrl = config.siteUrl;
   const backendUrl = `${siteUrl}/typo3/`;
-  const credentials = {
+  const credentials = saved?.credentials ?? {
     adminUsername: process.env.TYPO3_SETUP_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME,
     adminPassword: process.env.TYPO3_SETUP_ADMIN_PASSWORD || generateSecret("Admin"),
     adminEmail: process.env.TYPO3_SETUP_ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL,
@@ -298,10 +328,10 @@ function buildPlan(config) {
     editorEmail: process.env.TYPO3_TEST_EDITOR_EMAIL || DEFAULT_TEST_EDITOR_EMAIL,
   };
 
-  const oauthClientId =
-    process.env.TYPO3_OAUTH_CLIENT_ID || generateSecret("client");
-  const oauthClientSecret =
-    process.env.TYPO3_OAUTH_CLIENT_SECRET || generateSecret("secret");
+  const oauthClientId = saved?.oauthClientId ??
+    (process.env.TYPO3_OAUTH_CLIENT_ID || generateSecret("client"));
+  const oauthClientSecret = saved?.oauthClientSecret ??
+    (process.env.TYPO3_OAUTH_CLIENT_SECRET || generateSecret("secret"));
   const hooks = {
     workspaceCommand: normalizeCommandHook(
       process.env.TYPO3_SCAFFOLD_WORKSPACE_COMMAND,
@@ -396,7 +426,6 @@ function buildPlan(config) {
     oauthClientSecret,
     envFile,
     summaryMarkdown,
-    hooks,
     steps: [
       {
         name: "Configure DDEV project",
@@ -496,28 +525,6 @@ function buildPlan(config) {
         writeFile: path.join(config.instanceDir, ".codex-scaffold", "summary.md"),
         content: summaryMarkdown,
       },
-      {
-        name: "Persist scaffold state",
-        writeFile: path.join(config.instanceDir, ".codex-scaffold", "state.json"),
-        content: JSON.stringify(
-          {
-            version: SCAFFOLD_STATE_VERSION,
-            projectName: config.projectName,
-            instanceDir: config.instanceDir,
-            backendUrl,
-            siteUrl,
-            oauthClientId,
-            oauthClientSecret,
-            envFile,
-            summaryMarkdown,
-            hooks,
-            credentials,
-            createdAt: new Date().toISOString(),
-          },
-          null,
-          2,
-        ),
-      },
     ],
   };
 }
@@ -543,35 +550,40 @@ async function main() {
   const repoRoot = process.cwd();
   const instanceDir = path.resolve(repoRoot, config.instanceDir);
   config.instanceDir = instanceDir;
-  config.projectName = resolveProjectName(instanceDir, config.projectName);
-  config.siteUrl = `https://${config.projectName}.ddev.site`;
-
   const statePath = path.join(instanceDir, ".codex-scaffold", "state.json");
   const envPath = path.join(repoRoot, ".env.local");
   const summaryPath = path.join(instanceDir, ".codex-scaffold", "summary.md");
 
-  if (!config.dryRun && (await fileExists(statePath)) && !config.force) {
-    const existing = JSON.parse(await readFile(statePath, "utf8"));
-    checkScaffoldConnection(repoRoot, existing.siteUrl);
+  const existing = await loadState(statePath);
+  config.projectName = existing?.projectName ?? resolveProjectName(instanceDir, config.projectName);
+  config.siteUrl = existing?.siteUrl ?? `https://${config.projectName}.ddev.site`;
+  checkScaffoldConnection(repoRoot, config.siteUrl);
+
+  if (existing?.status === "complete") {
     console.log(`Scaffold already set up for ${existing.projectName}.`);
+    console.log(`Private credentials: ${statePath}`);
     console.log(`TYPO3 backend URL: ${existing.backendUrl}`);
     console.log(`Chat app start command: pnpm dev`);
-
-    if (existing.version >= SCAFFOLD_STATE_VERSION) {
-      if (existing.envFile && !(await fileExists(envPath))) {
-        await writeScaffoldEnvFile(envPath, existing.envFile);
-      }
-      if (existing.summaryMarkdown && !(await fileExists(summaryPath))) {
-        await writeFileIfChanged(summaryPath, existing.summaryMarkdown);
-      }
-    } else {
-      console.log("Generated helper files come from an older scaffold format. Re-run with --force to refresh them.");
+    if (config.dryRun) {
+      console.log("Dry run complete. Nothing was written.");
+      return;
     }
-
+    await chmod(statePath, 0o600);
+    if (config.force || !(await fileExists(envPath))) {
+      await writeScaffoldEnvFile(envPath, existing.envFile);
+    }
+    if (config.force || !(await fileExists(summaryPath))) {
+      await writeFileIfChanged(summaryPath, existing.summaryMarkdown);
+    }
     return;
   }
 
-  checkScaffoldConnection(repoRoot, config.siteUrl);
+  const plan = buildPlan(config, existing);
+  const start = existing ? plan.steps.findIndex((step) => step.name === existing.nextStep) : 0;
+  if (start < 0 || (existing && plan.steps[start].note)) {
+    throw new Error(`Cannot resume the saved step. Check your scaffold hooks and ${statePath}.`);
+  }
+  if (existing) console.log(`Resuming incomplete scaffold at "${existing.nextStep}".`);
   const missingPrereqs = [];
   if (!config.dryRun) {
     for (const command of ["ddev", "composer", "php"]) {
@@ -588,7 +600,25 @@ async function main() {
     return;
   }
 
-  const plan = buildPlan(config);
+  const state = {
+    version: SCAFFOLD_STATE_VERSION,
+    projectName: config.projectName,
+    instanceDir,
+    backendUrl: plan.backendUrl,
+    siteUrl: plan.siteUrl,
+    oauthClientId: plan.oauthClientId,
+    oauthClientSecret: plan.oauthClientSecret,
+    credentials: plan.credentials,
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+  };
+  const secrets = [
+    plan.credentials.adminPassword,
+    plan.credentials.editorPassword,
+    plan.oauthClientSecret,
+    process.env.TYPO3_SETUP_ADMIN_PASSWORD,
+    process.env.TYPO3_TEST_EDITOR_PASSWORD,
+    process.env.TYPO3_OAUTH_CLIENT_SECRET,
+  ].filter(Boolean);
   if (!config.dryRun) {
     await ensureDir(instanceDir);
     await ensureDir(path.join(instanceDir, ".codex-scaffold"));
@@ -597,15 +627,19 @@ async function main() {
   console.log(`Scaffolding TYPO3 instance in ${instanceDir}`);
   console.log(`Project name: ${config.projectName}`);
   console.log(`Mode: ${config.dryRun ? "dry-run" : "execute"}`);
+  console.log(`Private credentials: ${statePath}`);
   console.log("");
 
-  for (const step of plan.steps) {
+  for (const step of plan.steps.slice(start)) {
     if (step.note) {
       console.log(`- ${step.name}: ${step.note}`);
       continue;
     }
 
     console.log(`- ${step.name}`);
+    if (!config.dryRun) {
+      await saveState(statePath, { ...state, status: "incomplete", nextStep: step.name });
+    }
 
     if (step.writeFile) {
       const targetPath = path.resolve(repoRoot, step.writeFile);
@@ -622,13 +656,14 @@ async function main() {
     }
 
     if (step.shellCommandLine) {
-      console.log(`  ${shellCommandString(step.shellCommandLine)}`);
+      console.log("  Run configured shell hook");
       if (config.dryRun) {
         continue;
       }
       await runShell(step.shellCommandLine, {
         cwd: instanceDir,
         env: step.env,
+        secrets,
       });
       continue;
     }
@@ -643,6 +678,7 @@ async function main() {
     await run(step.command, step.args, {
       cwd: instanceDir,
       env: step.env,
+      secrets,
     });
   }
 
@@ -654,16 +690,18 @@ async function main() {
     return;
   }
 
-  await writeFileIfChanged(summaryPath, plan.summaryMarkdown);
+  await saveState(statePath, {
+    ...state,
+    status: "complete",
+    envFile: plan.envFile,
+    summaryMarkdown: plan.summaryMarkdown,
+  });
 
   console.log("");
   console.log("Scaffold complete.");
   console.log(`TYPO3 backend URL: ${plan.backendUrl}`);
   console.log(`Project directory: ${plan.siteUrl}`);
   console.log(`Chat app start command: pnpm dev`);
-  console.log(`Test editor credentials: ${plan.credentials.editorUsername} / ${plan.credentials.editorPassword}`);
-  console.log(`Admin credentials: ${plan.credentials.adminUsername} / ${plan.credentials.adminPassword}`);
-  console.log(`OAuth client: ${plan.oauthClientId}`);
 }
 
 main().catch((error) => {
