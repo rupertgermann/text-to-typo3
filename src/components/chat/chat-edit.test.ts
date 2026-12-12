@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isValidElement, type ReactNode, type SetStateAction } from "react";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport, createUIMessageStreamResponse, type ChatInit, type ChatTransport, type ChatOnFinishCallback, type UIMessage, type UIMessageChunk } from "ai";
+import { deferred } from "@/test/deferred";
 import { MessageBubble } from "./MessageBubble";
 import { ChatInterface } from "./ChatInterface";
 import type { Typo3UploadControls } from "./typo3-file-upload";
@@ -32,8 +33,7 @@ vi.mock("@ai-sdk/react", async (importOriginal) => ({
     hooks.onError = options.onError;
     hooks.onFinish = options.onFinish;
     hooks.sendAutomaticallyWhen = options.sendAutomaticallyWhen;
-    const chat = hooks.chat;
-    if (!chat) throw new Error("Chat fixture is missing");
+    const chat = hooks.chat ??= new Chat(options);
     return { messages: chat.messages, status: chat.status, error: chat.error ?? hooks.initialError, sendMessage: chat.sendMessage, regenerate: chat.regenerate, stop: chat.stop, clearError: chat.clearError, addToolApprovalResponse: chat.addToolApprovalResponse, setMessages: (messages: UIMessage[]) => { chat.messages = messages; } };
   },
 }));
@@ -60,13 +60,40 @@ function elements(node: ReactNode): React.ReactElement<TestProps>[] {
   if (!isValidElement<TestProps>(node)) return [];
   return [node, ...elements(node.props.children)];
 }
-function draw() {
+function draw(initialAutoApproveWrites = false) {
   hooks.cursor = 0;
-  return elements(ChatInterface({ initialAutoApproveWrites: false, conversationId: "edit", initialMessages: [], typo3BaseUrl: "https://typo3.example" }));
+  return elements(ChatInterface({ initialAutoApproveWrites, conversationId: "edit", initialMessages: [], typo3BaseUrl: "https://typo3.example" }));
 }
 const originalImage = { type: "file", mediaType: "image/png", filename: "page.png", url: "data:image/png;base64,aW1hZ2U=" } satisfies UIMessage["parts"][number];
 beforeEach(() => { hooks.states = []; hooks.initialError = undefined; hooks.onError = undefined; });
 afterEach(() => { vi.unstubAllGlobals(); });
+
+it.each([false, true])("blocks Send and Enter until auto-approval changes from %s, then sends the displayed choice", async (initial) => {
+  hooks.chat = null;
+  const save = deferred<Response>();
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (init.method === "PATCH") return save.promise;
+    if (url !== "/api/chat") throw new Error(`Unexpected request to ${url}`);
+    requests.push(JSON.parse(String(init.body)));
+    return createUIMessageStreamResponse({ stream: new ReadableStream({ start(controller) { controller.close(); } }) });
+  });
+
+  draw(initial).find((node) => node.type === "textarea")!.props.onChange!({ target: { value: "Create a page" } });
+  const before = draw();
+  const toggle = before.find((node) => Array.isArray(node.props.children) && node.props.children.includes("Auto-approve writes"))!;
+  toggle.props.onClick!();
+  const pending = draw();
+  expect(pending.find((node) => node.props.title === "Send message")!.props.disabled).toBe(true);
+  pending.find((node) => node.type === "textarea")!.props.onKeyDown!({ key: "Enter", shiftKey: false, preventDefault() {} });
+  await pending.find((node) => node.type === "form")!.props.onSubmit!({ preventDefault() {} });
+  expect(requests).toEqual([]);
+
+  save.resolve(Response.json({ auto_approve_writes: initial ? 0 : 1 }));
+  await vi.waitFor(() => expect(draw().find((node) => node.props.title === "Send message")!.props.disabled).toBe(false));
+  await draw().find((node) => node.type === "form")!.props.onSubmit!({ preventDefault() {} });
+  expect(requests).toMatchObject([{ conversationId: "edit", autoApproveWrites: !initial }]);
+});
 
 it.each([false, true])("retains original image parts when editing image-only=%s messages through the SDK", async (imageOnly) => {
   const original: UIMessage = { id: "original-user", role: "user", parts: [...(imageOnly ? [] : [{ type: "text" as const, text: "Inspect this image" }]), originalImage] };

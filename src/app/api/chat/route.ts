@@ -6,6 +6,7 @@ import { type ChatTurnTrigger } from "@/lib/chat-turn-resolution";
 
 export const POST = withAuth(async (request: NextRequest, auth) => {
   let body: {
+    autoApproveWrites?: unknown;
     messages?: unknown;
     conversationId?: unknown;
     messageId?: unknown;
@@ -35,6 +36,7 @@ export const POST = withAuth(async (request: NextRequest, auth) => {
 
   return streamChatExchange({
     auth,
+    autoApproveWrites: body.autoApproveWrites === true,
     conversationId,
     messageId,
     signal: request.signal,
