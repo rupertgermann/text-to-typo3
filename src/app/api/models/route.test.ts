@@ -23,6 +23,7 @@ describe("models route", () => {
   afterEach(async () => {
     await Promise.all(fakeModels.map((server) => server.close()));
     fakeModels = [];
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     testDatabase?.cleanup();
     testDatabase = null;
@@ -109,43 +110,55 @@ describe("models route", () => {
     );
   });
 
-  it("returns healthy provider models when another provider hangs", async () => {
+  async function setupProvidersWithTimeout() {
     vi.stubEnv("MODEL_CATALOG_TIMEOUT_MS", "50");
-    const [hangingProvider, healthyProvider] = await Promise.all([
-      startFakeOpenAICompatibleServer({
-        chatResponses: [],
-        modelsHang: true,
-      }),
-      startFakeOpenAICompatibleServer({
-        chatResponses: [],
-        models: [{ id: "healthy-chat", context_length: 4096 }],
-      }),
-    ]);
-    fakeModels.push(hangingProvider, healthyProvider);
+    const hangingRequest: { signal?: AbortSignal } = {};
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://healthy.test/models") {
+        return Response.json({
+          data: [{ id: "healthy-chat", context_length: 4096 }],
+        });
+      }
+      const signal = init?.signal;
+      if (String(input) !== "https://hanging.test/models" || !signal) {
+        throw new Error(`Unexpected catalog request: ${input}`);
+      }
+      hangingRequest.signal = signal;
+      signal.throwIfAborted();
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
     await db.insert(userSettings).values({
       user_id: LOCAL_TOKEN_USER_ID,
       custom_providers: JSON.stringify([
         {
           id: "hanging",
           displayName: "Hanging Provider",
-          baseUrl: hangingProvider.url,
+          baseUrl: "https://hanging.test",
         },
         {
           id: "healthy",
           displayName: "Healthy Provider",
-          baseUrl: healthyProvider.url,
+          baseUrl: "https://healthy.test",
         },
       ]),
     });
 
-    const startedAt = performance.now();
+    return hangingRequest;
+  }
+
+  it("returns healthy provider models when another provider hangs", async () => {
+    const hangingRequest = await setupProvidersWithTimeout();
     const response = await GET(
       new NextRequest("http://localhost/api/models"),
     );
     const catalog = await response.json();
-    const elapsed = performance.now() - startedAt;
 
-    expect(elapsed).toBeLessThan(500);
+    expect(hangingRequest.signal).toMatchObject({
+      aborted: true,
+      reason: { name: "TimeoutError" },
+    });
     expect(catalog.providers).toEqual([
       expect.objectContaining({
         providerId: "hanging",
@@ -170,34 +183,7 @@ describe("models route", () => {
   });
 
   it("streams provider catalog results as each provider settles", async () => {
-    vi.stubEnv("MODEL_CATALOG_TIMEOUT_MS", "50");
-    const [hangingProvider, healthyProvider] = await Promise.all([
-      startFakeOpenAICompatibleServer({
-        chatResponses: [],
-        modelsHang: true,
-      }),
-      startFakeOpenAICompatibleServer({
-        chatResponses: [],
-        models: [{ id: "healthy-chat", context_length: 4096 }],
-      }),
-    ]);
-    fakeModels.push(hangingProvider, healthyProvider);
-    await db.insert(userSettings).values({
-      user_id: LOCAL_TOKEN_USER_ID,
-      custom_providers: JSON.stringify([
-        {
-          id: "hanging",
-          displayName: "Hanging Provider",
-          baseUrl: hangingProvider.url,
-        },
-        {
-          id: "healthy",
-          displayName: "Healthy Provider",
-          baseUrl: healthyProvider.url,
-        },
-      ]),
-    });
-
+    const hangingRequest = await setupProvidersWithTimeout();
     const response = await GET(
       new NextRequest("http://localhost/api/models?stream=1"),
     );
@@ -206,6 +192,10 @@ describe("models route", () => {
       .split("\n")
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
+    expect(hangingRequest.signal).toMatchObject({
+      aborted: true,
+      reason: { name: "TimeoutError" },
+    });
     expect(response.headers.get("content-type")).toContain("application/x-ndjson");
     expect(events[0]).toMatchObject({ type: "metadata" });
     expect(events[1]).toMatchObject({
