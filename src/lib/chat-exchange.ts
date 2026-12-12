@@ -8,10 +8,11 @@ import {
   streamText,
   type UIMessage,
   isToolUIPart,
+  getToolName,
 } from "ai";
 import type { AuthenticatedUserContext } from "@/lib/auth";
 import { apiError, badRequest, notFound, upstreamError } from "@/lib/api-route";
-import { getAgentLoopMaxSteps, getAgentLoopStepOptions } from "@/lib/agent-loop-policy";
+import { getAgentLoopMaxSteps, getAgentLoopStepOptions, isSuccessfulWriteResult } from "@/lib/agent-loop-policy";
 import { getChatErrorMessage } from "@/lib/chat-errors";
 import {
   deserializeMessageParts,
@@ -164,7 +165,14 @@ export async function streamChatExchange({
     const requireWriteApproval = !autoApproveWrites || turn.conversation.auto_approve_writes !== 1;
 
     const uploadScope = { userId, conversationId };
-    const execution = createMcpExecution(signal, uploadScope, (receipt) => checkpoint.record(receipt));
+    // The SDK handles approvals before the first model step, outside its step history.
+    let writeResolved = turn.continuation?.parts.some(
+      (part) => isToolUIPart(part) && part.state === "approval-responded" && !part.approval.approved,
+    ) ?? false;
+    const execution = createMcpExecution(signal, uploadScope, (receipt) => {
+      checkpoint.record(receipt);
+      writeResolved ||= isSuccessfulWriteResult({ toolName: getToolName(receipt), output: receipt.output });
+    });
     let tools;
     try {
       if (nativeContinuation && providerResolution.providerKind !== "openai") {
@@ -274,7 +282,8 @@ export async function streamChatExchange({
           stepNumber,
           maxSteps,
           steps,
-          pendingUpload: execution.hasPendingUpload(),
+          toolsBlocked: execution.hasPendingUpload() || execution.hasUnknownOutcome(),
+          writeResolved,
         });
         return { ...stepOptions, messages: budgetModelMessages(stepMessages, contextBudget) };
       },

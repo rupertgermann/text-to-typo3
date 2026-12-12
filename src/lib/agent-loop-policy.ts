@@ -23,7 +23,8 @@ type AgentLoopStepOptionsInput = {
   stepNumber: number;
   maxSteps: number;
   steps: AgentLoopStep[];
-  pendingUpload?: boolean;
+  toolsBlocked?: boolean;
+  writeResolved?: boolean;
 };
 
 const mutationWords = new Set([
@@ -92,16 +93,15 @@ export function isWriteToolName(toolName: string): boolean {
   return getChangeTarget(toolName) !== undefined;
 }
 
-export function hasSuccessfulWriteResult(steps: AgentLoopStep[]): boolean {
-  return steps.some((step) =>
-    (step.toolResults ?? []).some((toolResult) => {
-      const meta = getMcpOutputMeta(toolResult.output);
-      const isWrite = meta?.operation === "write" || isWriteToolName(toolResult.toolName);
+export function isSuccessfulWriteResult({ toolName, output }: AgentLoopToolResult): boolean {
+  const meta = getMcpOutputMeta(output);
+  const isWrite = meta?.operation === "write" || isWriteToolName(toolName);
 
-      return isWrite && meta?.outcome !== "pending" &&
-        (!isRecord(toolResult.output) || toolResult.output.isError !== true);
-    }),
-  );
+  return isWrite && meta?.outcome !== "pending" && (!isRecord(output) || output.isError !== true);
+}
+
+export function hasSuccessfulWriteResult(steps: AgentLoopStep[]): boolean {
+  return steps.some((step) => step.toolResults?.some(isSuccessfulWriteResult));
 }
 
 export function getAgentLoopStepOptions({
@@ -110,15 +110,17 @@ export function getAgentLoopStepOptions({
   stepNumber,
   maxSteps,
   steps,
-  pendingUpload,
+  toolsBlocked,
+  writeResolved,
 }: AgentLoopStepOptionsInput): { toolChoice: "required" | "none" } | undefined {
-  if (pendingUpload || steps.some((step) =>
+  if (toolsBlocked || steps.some((step) =>
     step.toolResults?.some(({ output }) => getMcpOutputMeta(output)?.outcome === "pending"))) {
     return { toolChoice: "none" };
   }
   if (
     !isChatCompletionsPath ||
     !isTypo3MutationRequest(userText) ||
+    writeResolved ||
     hasSuccessfulWriteResult(steps)
   ) {
     return undefined;
