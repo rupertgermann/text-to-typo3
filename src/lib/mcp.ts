@@ -199,12 +199,7 @@ export function getMcpAuthorization(accessToken: string): Record<string, string>
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-function buildBackendRecordUrl(output: unknown): string | null {
-  if (!output || typeof output !== "object") {
-    return null;
-  }
-
-  const record = output as Record<string, unknown>;
+function getRecordIdentity(record: Record<string, unknown>) {
   const table =
     typeof record.table === "string"
       ? record.table
@@ -214,13 +209,13 @@ function buildBackendRecordUrl(output: unknown): string | null {
           ? record.recordTable
           : null;
 
-  const uidValue =
-    record.uid ??
-    record.id ??
-    record.recordUid ??
-    record.workspaceUid ??
-    record.newUid;
+  // A generic id identifies a record only when paired with its table.
+  const uid = record.uid ?? (table ? record.id : undefined) ?? record.recordUid ?? record.workspaceUid ?? record.newUid;
+  return { table, uid };
+}
 
+function buildBackendRecordUrl(record: Record<string, unknown>): string | null {
+  const { table, uid: uidValue } = getRecordIdentity(record);
   const uid = typeof uidValue === "number" || typeof uidValue === "string"
     ? String(uidValue)
     : null;
@@ -255,6 +250,18 @@ function uploadHasSource(input: unknown): boolean {
   return Boolean(asUploadUrl(input)) || (isRecord(input) && typeof input.content === "string" && input.content !== "");
 }
 
+function writeTableOutcome(result: Record<string, unknown>, data: Record<string, unknown>) {
+  if (result.isError === true || data.isError === true || result.success === false || data.success === false) {
+    return "rejected";
+  }
+  if (result.error || data.error) return "unknown";
+
+  // A successful MCP exchange alone does not confirm a TYPO3 record change.
+  const { uid } = getRecordIdentity(data);
+  const id = typeof uid === "string" && /^[1-9]\d*$/.test(uid) ? Number(uid) : uid;
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? "confirmed" : "unknown";
+}
+
 function normalizeMcpOutput({
   name, operation, result, input, uploadScope, autoApproved,
 }: {
@@ -268,6 +275,9 @@ function normalizeMcpOutput({
   const changeTarget = getChangeTarget(name);
   const approval = operation === "write" && autoApproved ? "auto-approved" : undefined;
   const data = getMcpResultData(result);
+
+  const outcome = operation === "write" && name === "WriteTable" ? writeTableOutcome(result, data) : undefined;
+  if (outcome === "unknown") return unknownWriteResult(changeTarget);
 
   if (name === "UploadFile") {
     const hasSource = uploadHasSource(input);
@@ -291,7 +301,9 @@ function normalizeMcpOutput({
   const { output, recordLinks } = getMcpRecordContent(result, name);
   return {
     ...(isRecord(output) ? output : {}),
+    ...(outcome === "rejected" ? { isError: true } : {}),
     _meta: {
+      ...(outcome ? { outcome } : {}),
       operation,
       changeTarget,
       approval,

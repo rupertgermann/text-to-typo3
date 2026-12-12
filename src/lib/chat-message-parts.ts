@@ -88,13 +88,19 @@ export function messagePartsForDisclosure(parts: UIMessage["parts"]): UIMessage[
     if (!isToolUIPart(part)) return part;
 
     const input = part.input === undefined ? undefined : getMcpRecordContent(part.input).output;
-    if (part.state === "output-available") {
-      return { ...part, input, output: mcpResultForDisclosure(part.output, getToolName(part)) };
+    const disclosed = { ...part, input };
+    if (typeof disclosed.approval?.reason === "string") {
+      disclosed.approval = {
+        ...disclosed.approval,
+        reason: redactTypo3PreviewUrls(disclosed.approval.reason),
+      };
     }
-    if (part.state === "output-error") {
-      return { ...part, input, errorText: redactTypo3PreviewUrls(part.errorText) };
+    if (disclosed.state === "output-available") {
+      disclosed.output = mcpResultForDisclosure(disclosed.output, getToolName(disclosed));
+    } else if (disclosed.state === "output-error") {
+      disclosed.errorText = redactTypo3PreviewUrls(disclosed.errorText);
     }
-    return { ...part, input };
+    return disclosed;
   });
 }
 
