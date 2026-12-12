@@ -16,6 +16,14 @@ type OpenAICompatibleModelsResponse = {
 
 export type ModelProvider = "openai" | "lmstudio" | "custom";
 
+export function normalizeProviderBaseUrl(value: string): string | null {
+  try {
+    return new URL(value.trim()).href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
 export interface AvailableModel {
   id: string;
   name: string;

@@ -107,6 +107,7 @@ export async function startFakeOpenAICompatibleServer({
   modelsStatus = 200,
   modelsDelayMs = 0,
   modelsHang = false,
+  onRequest,
 }: {
   chatResponses: FakeChatResponse[];
   chatStatus?: number;
@@ -114,12 +115,14 @@ export async function startFakeOpenAICompatibleServer({
   modelsStatus?: number;
   modelsDelayMs?: number;
   modelsHang?: boolean;
+  onRequest?: (request: http.IncomingMessage) => void;
 }): Promise<FakeOpenAICompatibleServer> {
   const chatRequests: unknown[] = [];
   const modelsRequests: unknown[] = [];
   let chatResponseIndex = 0;
 
   const server = http.createServer(async (request, response) => {
+    onRequest?.(request);
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
 
     if (request.method === "GET" && url.pathname === "/models") {

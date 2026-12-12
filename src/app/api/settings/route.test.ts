@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { NextRequest } from "next/server";
 import { GET, PATCH } from "./route";
 import { POST as chatPost } from "@/app/api/chat/route";
@@ -356,6 +356,65 @@ describe("settings route", () => {
       expect(outgoing).toContain("Continue");
       expect(Math.ceil(outgoing.length / 4)).toBeLessThan(8192);
     } finally {
+      await mcp.close();
+    }
+  });
+
+  it.each([false, true])("binds saved keys to the custom endpoint, with a replacement = %s", async (replace) => {
+    const original = crypto.randomUUID();
+    const replacement = crypto.randomUUID();
+    const requests: string[] = [];
+    const record = (endpoint: string) => ({ headers, url }: IncomingMessage) => {
+      const key = headers.authorization === `Bearer ${replacement}` ? "replacement"
+        : headers.authorization?.includes(original) ? "original" : "neither";
+      requests.push(`${endpoint} ${url} ${key}`);
+    };
+    const models = [{ id: "local-chat" }];
+    const first = await startFakeOpenAICompatibleServer({
+      models, chatResponses: [], onRequest: record("first"),
+    });
+    fakeModel = await startFakeOpenAICompatibleServer({
+      models, chatResponses: [createTextResponse({ text: "ok" })], onRequest: record("second"),
+    });
+    const mcp = await startFakeMcpServer();
+    vi.stubEnv("TYPO3_MCP_URL", mcp.url);
+    try {
+      const provider = { id: "saved", displayName: "Saved", baseUrl: first.url };
+      const initial = await patch({
+        modelId: "custom:saved:local-chat",
+        customProviders: [{ ...provider, baseUrl: first.url + "///", apiKey: original }],
+      });
+      const renamed = await patch({ customProviders: [{ ...provider, displayName: "Renamed" }] });
+      const changed = await patch({
+        customProviders: [{ ...provider, baseUrl: fakeModel.url, apiKey: replace ? replacement : undefined }],
+      });
+      for (const [response, hasApiKey] of [
+        [initial, true], [renamed, true], [changed, replace], [await GET(), replace],
+      ] as const) {
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        expect(body.includes(original) || body.includes(replacement)).toBe(false);
+        const [saved] = JSON.parse(body).customProviders;
+        expect.soft(saved.hasApiKey).toBe(hasApiKey);
+      }
+
+      await db.insert(conversations).values({ id: "keys", user_id: "local-token-user", title: "Test" });
+      const chat = await chatPost(new NextRequest("http://localhost/api/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          conversationId: "keys",
+          messages: [{ id: "user", role: "user", parts: [{ type: "text", text: "Hello" }] }],
+        }),
+      }));
+      expect(chat.status).toBe(200);
+      await chat.text();
+      const expected = replace ? "replacement" : "neither";
+      expect(requests).toEqual([
+        "first /models original", "first /models original",
+        `second /models ${expected}`, `second /chat/completions ${expected}`,
+      ]);
+    } finally {
+      await first.close();
       await mcp.close();
     }
   });

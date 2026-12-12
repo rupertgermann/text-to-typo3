@@ -7,6 +7,7 @@ import {
 } from "@/lib/client-query";
 import { readApiErrorMessage } from "@/lib/api-client";
 import {
+  normalizeProviderBaseUrl,
   type AvailableModel,
   type ProviderCatalog,
   type UserModelCatalog,
@@ -489,7 +490,13 @@ export function useSettingsForm({
     customModels,
     customProviderById,
     customProviderConnections,
-    customProviders,
+    customProviders: customProviders.map((provider) => {
+      const saved = settings?.customProviders.find(({ id }) => id === provider.id);
+      return {
+        ...provider,
+        hasApiKey: Boolean(saved?.hasApiKey && saved.baseUrl === normalizeProviderBaseUrl(provider.baseUrl)),
+      };
+    }),
     draftInitialized,
     error: error ?? settingsError?.message ?? null,
     handleSave,
