@@ -83,7 +83,7 @@ it.each([true, false])("renders an explicit file handoff on a collapsed tool cal
     },
     typo3BaseUrl: "https://typo3.test",
     compact,
-    uploadControls: { conversationId: "current", statuses: new Map(), onUpload() {} },
+    uploadControls: { statuses: new Map(), onUpload() {} },
   }));
   expect(html).toContain("Upload a local file to TYPO3 file storage");
   expect(html).toContain("Choose a file");
@@ -103,5 +103,26 @@ it("does not show a pending upload as applied even when its chooser is unavailab
     },
   }));
   expect(html).not.toContain("Applied in TYPO3 file storage");
+  expect(html).not.toContain("Queued in workspace");
+});
+
+it("shows a saved local upload and its usable UID after reopening the chat", () => {
+  const html = renderToStaticMarkup(createElement(ToolCallCard, {
+    part: {
+      type: "tool-UploadFile",
+      toolCallId: "local-upload",
+      state: "output-available",
+      output: {
+        uid: 804, fileName: "seasonal image_01.png", publicUrl: "https://typo3.test/fileadmin/seasonal.png",
+        _meta: { operation: "write", changeTarget: "storage", outcome: "uploaded" },
+      },
+    },
+    uploadControls: { statuses: new Map(), onUpload() {}, onUseFile() {} },
+  }));
+  expect(html).toContain("seasonal image_01.png");
+  expect(html).toContain("File UID <strong>804</strong>");
+  expect(html).toContain("Use file in chat");
+  expect(html).toContain("Open uploaded file");
+  expect(html).not.toContain('type="file"');
   expect(html).not.toContain("Queued in workspace");
 });
