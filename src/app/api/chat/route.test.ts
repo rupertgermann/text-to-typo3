@@ -843,7 +843,7 @@ describe("chat route integration", () => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [createTextResponse({ text: "Revised answer" }), createTextResponse({ text: "New image answer" })] });
     await seedTokenModeConversation({ conversationId: "edit-images", fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Images" });
-    const originalImage = { type: "file", mediaType: "image/png", filename: "original.png", url: "data:image/png;base64,aW1hZ2U=" } satisfies UIMessage["parts"][number];
+    const originalImage = { type: "file", mediaType: "image/png", filename: "original.png", url: "data:image/png;base64," + Buffer.alloc(8000).toString("base64") } satisfies UIMessage["parts"][number];
     const newImage = { ...originalImage, filename: "replacement.png", url: "data:image/png;base64,bmV3" };
     await db.insert(messages).values({ id: "image-user", conversation_id: "edit-images", role: "user", content: "Original question", tool_calls: JSON.stringify([{ type: "text", text: "Original question" }, originalImage]) });
     const transport = new DefaultChatTransport({ api: "http://localhost/api/chat", body: { conversationId: "edit-images" }, fetch: async (input, init) => POST(new Request(String(input), init) as never) });
@@ -1308,17 +1308,118 @@ describe("chat route integration", () => {
     expect(assistant?.output_tokens).toBeNull();
   });
 
+  it.each([
+    { contextWindow: 4096, outputTokens: 512 },
+    { contextWindow: 128000, outputTokens: 4096 },
+  ])("retains a short exchange and reserves reply space on a $contextWindow-token model", async ({ contextWindow, outputTokens }) => {
+    const conversationId = "short-history";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({
+      chatResponses: [
+        createTextResponse({ text: "The page is Home." }),
+        createTextResponse({ text: "Yes." }),
+      ],
+    });
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url,
+      modelContextWindow: contextWindow, title: "Pages",
+    });
+
+    await (await postChat({ conversationId, text: "Which page?" })).text();
+    await (await postChat({ conversationId, text: "Is it published?" })).text();
+
+    expect(fakeModel.chatRequests[1]).toMatchObject({
+      messages: [
+        { role: "system" },
+        { role: "user", content: "Which page?" },
+        { role: "assistant", content: "The page is Home." },
+        { role: "user", content: "Is it published?" },
+      ],
+      max_tokens: outputTokens,
+    });
+  });
+
+  it("rejects a turn that cannot fit alongside instructions and tools without saving it", async () => {
+    const conversationId = "over-budget";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [] });
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url,
+    });
+
+    const response = await postChat({ conversationId, text: "x".repeat(4200) });
+
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({
+      code: "context_window_exceeded",
+      message: expect.stringMatching(/shorten.*larger context/i),
+    });
+    expect(fakeModel.chatRequests).toEqual([]);
+    expect(await persistedUiMessages(conversationId)).toEqual([]);
+  });
+
+  it("keeps an oversized approval continuation pending without executing it", async () => {
+    const conversationId = "large-approval";
+    fakeMcp = await startFakeMcpServer();
+    fakeModel = await startFakeOpenAICompatibleServer({ chatResponses: [] });
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages",
+    });
+    const pending = {
+      type: "tool-WriteTable", toolCallId: "write", state: "approval-requested",
+      input: { table: "pages" }, approval: { id: "approval" },
+    } satisfies UIMessage["parts"][number];
+    await db.insert(messages).values([
+      { id: "question", conversation_id: conversationId, role: "user", content: "Create a page", created_at: 1 },
+      { id: "reply", conversation_id: conversationId, role: "assistant", content: "", tool_calls: JSON.stringify([pending]), created_at: 2 },
+    ]);
+    const before = await persistedUiMessages(conversationId);
+    const response = await postChatMessages({
+      conversationId,
+      messages: [{ ...before[1], parts: [{
+        ...pending, state: "approval-responded",
+        approval: { id: "approval", approved: false, reason: "x".repeat(14000) },
+      }] }],
+    });
+
+    await response.text();
+    expect(response.status).toBe(400);
+    expect(await persistedUiMessages(conversationId)).toEqual(before);
+    expect(fakeMcp.toolCalls).toEqual([]);
+    expect(fakeModel.chatRequests).toEqual([]);
+  });
+
+  it("stops before another model call when a new tool result makes the current turn too large", async () => {
+    const conversationId = "large-result";
+    const records = "x".repeat(16000);
+    fakeMcp = await startFakeMcpServer({ toolResults: { ReadTable: { records } } });
+    fakeModel = await startFakeOpenAICompatibleServer({
+      chatResponses: [
+        createToolCallResponse({ toolCallId: "read", toolName: "ReadTable", argumentsJson: "{}" }),
+        createTextResponse({ text: "Unexpected second call" }),
+      ],
+    });
+    await seedTokenModeConversation({
+      conversationId, fakeMcpUrl: fakeMcp.url, fakeModelUrl: fakeModel.url, title: "Pages",
+    });
+
+    const response = await postChat({ conversationId, text: "List all records" });
+    const stream = await response.text();
+
+    expect(fakeModel.chatRequests).toHaveLength(1);
+    expect(stream).toMatch(/fewer records.*larger context/i);
+    expect((await latestAssistantMessage(conversationId))?.tool_calls).toContain(records);
+  });
+
   it("budgets oversized tool history out of the model request without changing persisted rows", async () => {
     fakeMcp = await startFakeMcpServer();
     fakeModel = await startFakeOpenAICompatibleServer({
       chatResponses: [createTextResponse({ text: "Budgeted answer." })],
-      models: [{ id: "fake-typo3-model", context_length: 300 }],
     });
     await seedTokenModeConversation({
       conversationId: "conversation-budget",
       fakeMcpUrl: fakeMcp.url,
       fakeModelUrl: fakeModel.url,
-      modelContextWindow: 300,
     });
     const hugeToolOutput = "very-large-tool-output ".repeat(1000);
     await db.insert(messages).values({
@@ -1360,7 +1461,13 @@ describe("chat route integration", () => {
       where: eq(messages.id, "old-assistant-tool-output"),
     });
 
-    expect(requestPayload).toContain("Newest question should stay");
+    expect(firstModelRequest.messages).toMatchObject([
+      { role: "system" },
+      { role: "user", content: "Read many old rows" },
+      { role: "assistant", tool_calls: [{ id: "call-huge-read" }] },
+      { role: "tool", tool_call_id: "call-huge-read", content: expect.stringContaining("condensed") },
+      { role: "user", content: "Newest question should stay" },
+    ]);
     expect(requestPayload).not.toContain("very-large-tool-output");
     expect(fakeModel.modelsRequests).toHaveLength(0);
     expect(persistedHugeMessage?.tool_calls).toContain("very-large-tool-output");
