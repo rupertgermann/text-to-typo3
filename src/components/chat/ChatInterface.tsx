@@ -53,7 +53,6 @@ import { derivePendingApprovals } from "@/lib/pending-approvals";
 import { deriveQueuedWorkspaceChanges } from "./tool-rendering";
 import {
   putTypo3File,
-  saveTypo3UploadReceipt,
   type Typo3Upload,
   type Typo3UploadControls,
   type UploadStatus,
@@ -243,7 +242,6 @@ export function ChatInterface({
     setUploadStatuses((current) => new Map(current).set(upload.id, { kind: "uploading" }));
     try {
       const status = await putTypo3File({ conversationId, upload, file });
-      if (status.kind === "complete") saveTypo3UploadReceipt(conversationId, upload.id, status.receipt);
       setUploadStatuses((current) => new Map(current).set(upload.id, status));
     } finally {
       activeUploads.current.delete(upload.id);
@@ -262,11 +260,10 @@ export function ChatInterface({
   }, [editingMessageId, isLoading]);
 
   const uploadControls = useMemo<Typo3UploadControls>(() => ({
-    conversationId,
     statuses: uploadStatuses,
     onUpload: (upload, file) => void uploadFile(upload, file),
     onUseFile: isBusy || editingMessageId ? undefined : useUploadedFile,
-  }), [conversationId, editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
+  }), [editingMessageId, isBusy, uploadFile, uploadStatuses, useUploadedFile]);
 
   const handleTranscriptScroll = useCallback(() => {
     const viewport = transcriptViewportRef.current;

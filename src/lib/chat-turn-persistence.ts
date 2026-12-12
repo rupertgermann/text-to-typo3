@@ -8,6 +8,7 @@ import {
   serializeMessageParts,
 } from "@/lib/chat-message-parts";
 import type { ChatTurnResolution } from "@/lib/chat-turn-resolution";
+import { retainUploadResults } from "@/lib/typo3-upload-history";
 import { redactTypo3PreviewUrls } from "@/lib/mcp-result-content";
 
 export type TitleGenerator = (input: {
@@ -84,7 +85,7 @@ export function createWriteCheckpoint(conversationId: string, continuation?: UIM
 
   function record(receipt: WriteReceipt) {
     const next = new Map(writes).set(receipt.toolCallId, receipt);
-    const tool_calls = serializeMessageParts(merge(continuation?.parts ?? [], next));
+    const tool_calls = serializeMessageParts(retainUploadResults(id, merge(continuation?.parts ?? [], next)));
     if (savedId) {
       const updated = db.update(messages).set({ tool_calls })
         .where(and(eq(messages.id, id), eq(messages.conversation_id, conversationId)))
@@ -127,7 +128,6 @@ export async function persistChatTurn({
   ) {
     const assistantMessageValues = {
       content: assistantText,
-      tool_calls: serializeMessageParts(responseParts),
       input_tokens: tokenUsage.inputTokens,
       output_tokens: tokenUsage.outputTokens,
     };
@@ -181,7 +181,10 @@ export async function persistChatTurn({
       }
       if (continuationAssistantMessageId) {
         tx.update(messages)
-          .set(assistantMessageValues)
+          .set({
+            ...assistantMessageValues,
+            tool_calls: serializeMessageParts(retainUploadResults(continuationAssistantMessageId, responseParts)),
+          })
           .where(
             and(
               eq(messages.id, continuationAssistantMessageId),
@@ -196,6 +199,7 @@ export async function persistChatTurn({
             conversation_id: conversation.id,
             role: "assistant",
             ...assistantMessageValues,
+            tool_calls: serializeMessageParts(responseParts),
           })
           .run();
       }
